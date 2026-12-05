@@ -1226,6 +1226,7 @@ export interface UsageCounters {
   estimated_cached?: number
   gen_tokens?: number
   gen_time_s?: number
+  decode_time_s?: number
 }
 
 export interface UsageMember {

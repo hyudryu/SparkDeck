@@ -1623,6 +1623,31 @@ class DistributedLaunchTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(speed["tokens"], 300)
             self.assertAlmostEqual(speed["active_time_s"], 10.0)
             self.assertAlmostEqual(speed["tok_s"], 30.0)
+            self.assertAlmostEqual(controller.active_decode_time_s(["model"]), 10.0)
+
+    def test_cluster_active_decode_time_preserves_disjoint_origin_intervals(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            controller = self._usage_sync_manager(
+                root, "controller",
+                {"model": {"output": 100, "gen_tokens": 100, "gen_time_s": 10, "decode_time_s": 10.0}},
+                {},
+            )
+            worker = self._usage_sync_manager(
+                root, "worker",
+                {"model": {"output": 200, "gen_tokens": 200, "gen_time_s": 15, "decode_time_s": 15.0}},
+                {},
+            )
+            controller.token_usage_sync["origins"]["controller"]["speed_samples"] = {
+                "model": [{"tokens": 100, "started_at": 1000, "ended_at": 1010}],
+            }
+            worker.token_usage_sync["origins"]["worker"]["speed_samples"] = {
+                "model": [{"tokens": 200, "started_at": 2000, "ended_at": 2015}],
+            }
+            controller.merge_token_usage_sync(worker.token_usage_sync_snapshot())
+
+            self.assertAlmostEqual(controller.active_decode_time_s(["model"]), 25.0)
+            self.assertAlmostEqual(controller.token_stats["model"]["decode_time_s"], 25.0)
 
     def test_cluster_speed_is_independent_of_remote_wall_clock_skew(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -1731,6 +1756,7 @@ class DistributedLaunchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rows[0]["stats"]["cached"], 120)
         self.assertEqual(rows[0]["stats"]["output"], 300)
         self.assertEqual(rows[0]["stats"]["requests"], 2)
+        self.assertAlmostEqual(rows[0]["stats"]["decode_time_s"], 10.0)
         self.assertAlmostEqual(rows[0]["speed"]["tok_s"], 30.0)
 
     def test_usage_routing_rule_rolls_source_into_destination_row(self) -> None:

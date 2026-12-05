@@ -431,7 +431,9 @@ describe('SparkDeck application shell', () => {
     controllerReachable = false
     window.dispatchEvent(new Event('sparkdeck:onboarding-changed'))
     expect(await screen.findByRole('heading', { name: 'Controller unavailable' })).toBeInTheDocument()
-    expect(document.querySelector('.app-shell')).not.toHaveClass('chat-fullscreen')
+    // AppShell clears full-window mode in an effect that runs after the
+    // outage screen commits, so wait for that follow-up render.
+    await waitFor(() => expect(document.querySelector('.app-shell')).not.toHaveClass('chat-fullscreen'))
   })
 })
 

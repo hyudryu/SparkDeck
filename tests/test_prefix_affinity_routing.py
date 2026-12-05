@@ -48,27 +48,31 @@ class PrefixRoutingTests(unittest.IsolatedAsyncioTestCase):
         await self.send(manager, prompt(2))
         self.assertEqual([c.args[1]['node_id'] for c in manager._proxy_cluster_member.await_args_list], ['node-0', 'node-0'])
 
-    async def test_concurrent_cached_requests_spread_within_one(self):
+    async def test_concurrent_cached_requests_stay_sticky_until_lead_limit(self):
         manager, _ = setup()
-        # Hold each dispatch in flight (acquire without release) so the second
-        # and third concurrent arrivals see the cached replica already busy.
+        # Hold each dispatch in flight (acquire without release) so concurrent
+        # arrivals see the cached replica's active load grow: the first 4 stay
+        # sticky on the cache owner, and once the cached replica leads the
+        # idle replica by 4, further arrivals spread to the other replica.
         async def hold(deployment, member, *args, **kwargs):
             manager._acquire_cluster_member('d', member)
             return {'choices': []}
         manager._proxy_cluster_member.side_effect = hold
-        for _ in range(3):
+        await self.send(manager, prompt())  # seeds cache on node-0 (active=1)
+        for _ in range(5):
             await self.send(manager, prompt(2))
-        nodes = {c.args[1]['node_id'] for c in manager._proxy_cluster_member.await_args_list}
-        self.assertEqual(nodes, {'node-0', 'node-1'})
-        self.assertEqual(sorted(manager._cluster_member_loads().values()), [1, 2])
+        nodes = [c.args[1]['node_id'] for c in manager._proxy_cluster_member.await_args_list]
+        self.assertEqual(nodes, ['node-0', 'node-0', 'node-0', 'node-0', 'node-1', 'node-1'])
+        self.assertEqual(sorted(manager._cluster_member_loads().values()), [2, 4])
 
     async def test_reservation_holds_across_readiness_probe(self):
         # Real unlimited path (no gate): a request still awaiting its readiness
         # probe must keep its load reservation, so a concurrent cached request
-        # sees it busy and routes to the other replica instead of queueing on
-        # the same member.
+        # sees the cached replica already at its concurrency cap and routes to
+        # the other replica instead of queueing on the same member.
         from manager import LOCAL_NODE_ID
         manager, deployment = setup()
+        deployment['launch_settings'] = {'extra_args': ['--max-num-seqs', '1']}
         del manager._proxy_cluster_member  # exercise the real gated/unlimited path
         for member in deployment['members']:
             member['node_id'] = LOCAL_NODE_ID
@@ -133,10 +137,11 @@ class PrefixRoutingTests(unittest.IsolatedAsyncioTestCase):
         manager.deployments = [{'id': 'd', 'mode': 'replicated', 'members': members}]
         manager._proxy_cluster_member = AsyncMock(return_value={'choices': []})
         await self.send(manager, prompt())  # caches on engine-0 (idle at the time)
-        # Codex scenario: cached member at 2, healthy member at 1, failed
-        # member idle at 0. The request must reach the load-1 healthy replica
-        # first instead of burning a failed probe on the exited one.
-        for _ in range(2):
+        # Codex scenario: cached member exceeds the load lead over the healthy
+        # peer (5 vs 1, diff 4 >= lead limit 4), while a failed member sits
+        # idle at 0. The request must reach the load-1 healthy replica first
+        # instead of burning a failed probe on the exited one.
+        for _ in range(5):
             manager._acquire_cluster_member('d', members[0])
         manager._acquire_cluster_member('d', members[1])
         await self.send(manager, prompt(2))
@@ -164,12 +169,107 @@ class PrefixRoutingTests(unittest.IsolatedAsyncioTestCase):
         manager, deployment = setup('grouped_sharded')
         await self.send(manager, prompt())
         preferred = deployment['members'][0]
-        # A single in-flight request already leaves the cached group one above
-        # the idle group, so a cached follow-up must spread instead of stacking.
+        # Up to 3 active requests ahead of an idle group stays sticky to
+        # preserve the prompt cache; once 4 ahead, overflow balances to group 1.
+        for _ in range(3):
+            manager._acquire_cluster_member('d', preferred)
+        await self.send(manager, prompt(2))
+        self.assertEqual(manager._proxy_cluster_member.await_args.args[1]['instance_id'], 0)
+        self.assertEqual(manager._proxy_cluster_member.await_args.args[1]['rank'], 0)
         manager._acquire_cluster_member('d', preferred)
         await self.send(manager, prompt(2))
         self.assertEqual(manager._proxy_cluster_member.await_args.args[1]['instance_id'], 1)
         self.assertEqual(manager._proxy_cluster_member.await_args.args[1]['rank'], 0)
+
+    async def test_high_concurrency_jitter_stays_sticky_and_caps_skew(self):
+        manager, deployment = setup()
+        await self.send(manager, prompt())  # caches on node-0
+        # 16 active on node-1, 20 active on node-0 (diff=4, lead limit=8): stays sticky.
+        for _ in range(20):
+            manager._acquire_cluster_member('d', deployment['members'][0])
+        for _ in range(16):
+            manager._acquire_cluster_member('d', deployment['members'][1])
+        await self.send(manager, prompt(2))
+        self.assertEqual(manager._proxy_cluster_member.await_args.args[1]['node_id'], 'node-0')
+        # Push node-0 to 24 vs 16 (diff=8 >= lead limit 8): yields to node-1.
+        for _ in range(4):
+            manager._acquire_cluster_member('d', deployment['members'][0])
+        await self.send(manager, prompt(2))
+        self.assertEqual(manager._proxy_cluster_member.await_args.args[1]['node_id'], 'node-1')
+
+    async def test_saturated_cached_replica_yields_to_replica_with_free_slots(self):
+        manager, deployment = setup()
+        deployment['launch_settings'] = {'extra_args': ['--max-num-seqs', '8']}
+        await self.send(manager, prompt())  # caches on node-0
+        # When both replicas are saturated (8 vs 8), stay sticky to node-0.
+        for _ in range(8):
+            manager._acquire_cluster_member('d', deployment['members'][0])
+            manager._acquire_cluster_member('d', deployment['members'][1])
+        await self.send(manager, prompt(2))
+        self.assertEqual(manager._proxy_cluster_member.await_args.args[1]['node_id'], 'node-0')
+        # Once node-1 frees slots (6 < 8) while node-0 stays saturated (8 >= 8),
+        # diff=2 is within lead limit 4, yet saturation must yield to node-1.
+        for _ in range(2):
+            manager._release_cluster_member('d', deployment['members'][1])
+        await self.send(manager, prompt(2))
+        self.assertEqual(manager._proxy_cluster_member.await_args.args[1]['node_id'], 'node-1')
+
+    async def test_64_concurrent_alternating_users_preserve_stickiness_and_balance(self):
+        import random
+        manager, deployment = setup()
+        rng = random.Random(7)
+
+        async def serve(dep, member, model, body, endpoint, cancel, **kwargs):
+            manager._acquire_cluster_member('d', member)
+            try:
+                await asyncio.sleep(rng.uniform(0.002, 0.012))
+                return {'choices': [{'message': {'role': 'assistant', 'content': 'ok'}}]}
+            finally:
+                manager._release_cluster_member('d', member)
+
+        manager._proxy_cluster_member.side_effect = serve
+        first_node = {}
+        sticky_hits = 0
+        followup_turns = 0
+        max_skew = 0
+
+        async def run_user(uid: int):
+            nonlocal sticky_hits, followup_turns, max_skew
+            await asyncio.sleep(rng.uniform(0.0, 0.01))
+            messages = [
+                {'role': 'system', 'content': 'Shared AGENTS.md instructions'},
+                {'role': 'user', 'content': f'Unique task for user {uid}'},
+            ]
+            for turn in range(8):
+                obs = {}
+                await self.send(
+                    manager,
+                    {'model': 'deepseek', 'messages': list(messages)},
+                    caller_ip='10.0.0.10',
+                    route_observation=obs,
+                )
+                node_id = obs['member']['node_id']
+                loads = [
+                    manager._cluster_member_active('d', m)
+                    for m in deployment['members']
+                ]
+                max_skew = max(max_skew, max(loads) - min(loads))
+                if turn == 0:
+                    first_node[uid] = node_id
+                else:
+                    followup_turns += 1
+                    if node_id == first_node[uid]:
+                        sticky_hits += 1
+                messages.append({'role': 'assistant', 'content': f'reply {uid}-{turn}'})
+                messages.append({'role': 'user', 'content': f'next {uid}-{turn}'})
+                await asyncio.sleep(rng.uniform(0.001, 0.008))
+
+        await asyncio.gather(*(run_user(u) for u in range(64)))
+        stickiness = sticky_hits / followup_turns
+        self.assertGreaterEqual(stickiness, 0.90, f'expected >=90% stickiness, got {stickiness:.3f}')
+        # Initial turns spread across both replicas rather than pinning all 64 users to one.
+        counts = {n: list(first_node.values()).count(n) for n in ('node-0', 'node-1')}
+        self.assertGreaterEqual(min(counts.values()), 24, f'unbalanced initial spread: {counts}')
 
     async def test_restart_and_caller_boundary_discard_old_affinity(self):
         for change in ('container', 'caller'):

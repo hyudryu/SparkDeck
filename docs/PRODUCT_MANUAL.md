@@ -53,9 +53,12 @@ and tool definitions alone do not establish affinity. Later turns must extend
 a complete previously served prompt and contain assistant history. Tool and
 leading-message changes invalidate the match rather than imply a cache hit.
 
-Affinity yields when the preferred group has more than two additional active
-requests compared with the least-loaded group, and normal failover remains in
-effect. Hints contain hashes, expire after 30 minutes of inactivity, and reset
+Affinity stays sticky through normal active-stream fluctuations and yields when
+the preferred group reaches its configured per-replica concurrency limit while
+another healthy group has free slots, or when its active load reaches at least
+four requests (or 50% of the least-loaded group's active count, whichever is
+larger) above the least-loaded healthy group; normal failover remains in effect.
+Hints contain hashes, expire after 30 minutes of inactivity, and reset
 on controller restart or tracked deployment changes. They predict cache
 locality, not guaranteed engine cache residency. Plain text completions and
 requests without usable conversation history retain ordinary load balancing.

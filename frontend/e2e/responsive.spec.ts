@@ -10,6 +10,10 @@ const benchmarkCurves = [
   { context: 100000, prompt: [2800, 3100, 2500, 2900], generation: [84, 18, 6, 3] },
 ]
 
+function recentUsageDate() {
+  return new Date(Date.now() - 86_400_000).toISOString().slice(0, 10)
+}
+
 test.beforeEach(async ({ page }) => {
   let settings = { theme: 'light', default_runtime: 'vllm', default_context_length: 8192, community_api_url: '' }
   await page.route((url) => url.pathname.startsWith('/api/'), async (route) => {
@@ -36,8 +40,9 @@ test.beforeEach(async ({ page }) => {
         speed: { tokens: 750, active_time_s: 25, tok_s: 30, legacy: false }, total_cost: 1.25, cost_estimated: false,
       }],
     }
-    else if (path === '/api/token-stats/hourly') body = [{ hour: '2026-08-26T11', input: 600, cached: 200, output: 250, requests: 2 }]
-    else if (path === '/api/token-stats/daily') body = [{ date: '2026-08-26', input: 600, cached: 200, output: 250, requests: 2 }]
+    // Keep usage history inside the page's rolling 30-day trend window.
+    else if (path === '/api/token-stats/hourly') body = [{ hour: `${recentUsageDate()}T11`, input: 600, cached: 200, output: 250, requests: 2 }]
+    else if (path === '/api/token-stats/daily') body = [{ date: recentUsageDate(), input: 600, cached: 200, output: 250, requests: 2 }]
     else if (path.endsWith('/stats')) body = { cpu_pct: 24, cpu_temp_c: 52, gpus: [{ index: 0, name: 'Test GPU', util: 48, mem_used_mib: 8192, mem_total_mib: 32768, temp: 61 }], active_requests: { 'test-model': { connections: 2, output_tok_s: 18.4, queued: 3 } }, ts: 1787724000 }
     else if (path.endsWith('/inference-queue')) body = { 'dep-1': { model: 'test-model', running: 2, queued: 3, oldest_wait_seconds: 1.5 } }
     else if (path.endsWith('/deployments')) body = { items: [{ id: 'dep-1', alias: 'Test model', runtime: 'vllm', kind: 'managed', model: { repository: 'org/test-model' }, status: 'running', settings: {} }] }

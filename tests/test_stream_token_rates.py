@@ -194,6 +194,27 @@ class StreamTokenRateTests(unittest.TestCase):
 
         self.assertAlmostEqual(instance.active_decode_time_s(["model"]), 200.0)
 
+    def test_merged_models_preserve_overlap_after_speed_sample_eviction(self) -> None:
+        instance = self.recording_manager()
+        instance.speed_samples = {}
+        instance._record_speed_sample = Manager._record_speed_sample.__get__(instance, Manager)
+        # Two models decode concurrently for 10s over [1000, 1010].
+        with mock.patch.object(manager_module.time, "time", side_effect=[1010.0, 1010.0, 2001.0]):
+            instance._record_tokens("model-a", 100, 100, gen_time_s=10.0)
+            instance._record_tokens("model-b", 100, 200, gen_time_s=10.0)
+            self.assertAlmostEqual(
+                instance.active_decode_time_s(["model-a", "model-b"]), 10.0,
+            )
+            # A disjoint 1s 1M-token request on model-a evicts [1000, 1010]
+            # from speed_samples["model-a"]. Lifetime decode time for the
+            # merged group must stay 11s, not jump to 21s.
+            instance._record_tokens("model-a", 100, 1_000_000, gen_time_s=1.0)
+
+        self.assertEqual(len(instance.speed_samples["model-a"]), 1)
+        self.assertAlmostEqual(
+            instance.active_decode_time_s(["model-a", "model-b"]), 11.0,
+        )
+
     def test_live_request_reports_pp_speed_after_first_token(self) -> None:
         instance = Manager.__new__(Manager)
         instance._req_seq = 0
@@ -512,6 +533,62 @@ class VllmStreamUsageTests(unittest.IsolatedAsyncioTestCase):
         usage_args = instance._record_usage.call_args.args
         self.assertEqual(usage_args[:2], ("model", final_usage))
         self.assertAlmostEqual(usage_args[2], 3.0)
+        self.assertAlmostEqual(usage_args[3], 1.0)
+
+    async def test_unsloth_stream_finalizes_usage_at_done_before_trailing_transport_error(self) -> None:
+        final_usage = {"prompt_tokens": 100, "completion_tokens": 4}
+        lines = [
+            (11.0, f"data: {json.dumps({'choices': [{'delta': {'content': 'a'}}]})}"),
+            (13.0, f"data: {json.dumps({'choices': [{'delta': {'content': 'b'}}], 'usage': final_usage})}"),
+            (13.0, "data: [DONE]"),
+        ]
+        clock = [10.0]
+
+        class Response:
+            status_code = 200
+
+            async def aiter_lines(self):
+                for ts, line in lines:
+                    clock[0] = ts
+                    yield line
+                raise RuntimeError("trailing transport disconnect after DONE")
+
+        class StreamContext:
+            async def __aenter__(self):
+                return Response()
+
+            async def __aexit__(self, *_args):
+                return None
+
+        class Http:
+            def stream(self, _method, _url, *, json, timeout):
+                return StreamContext()
+
+        instance = Manager.__new__(Manager)
+        instance.http = Http()
+        instance._active_reqs = {}
+        instance._track_start = mock.Mock(return_value=12)
+        instance._track_output = mock.Mock()
+        instance._track_prompt_processing = mock.Mock()
+        instance._record_usage = mock.Mock()
+        instance._track_end = mock.Mock()
+
+        with mock.patch.object(
+            manager_module.time, "monotonic", side_effect=lambda: clock[0],
+        ):
+            chunks = [
+                chunk async for chunk in instance._unsloth_stream(
+                    "http://127.0.0.1:8080/v1/chat/completions",
+                    {"model": "model", "stream": True},
+                    "model",
+                )
+            ]
+
+        self.assertEqual(len(chunks), 3)
+        instance._record_usage.assert_called_once()
+        usage_args = instance._record_usage.call_args.args
+        self.assertEqual(usage_args[:2], ("model", final_usage))
+        self.assertAlmostEqual(usage_args[2], 2.0)
         self.assertAlmostEqual(usage_args[3], 1.0)
 
 

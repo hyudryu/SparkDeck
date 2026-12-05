@@ -1649,6 +1649,33 @@ class DistributedLaunchTests(unittest.IsolatedAsyncioTestCase):
             self.assertAlmostEqual(controller.active_decode_time_s(["model"]), 25.0)
             self.assertAlmostEqual(controller.token_stats["model"]["decode_time_s"], 25.0)
 
+    def test_cluster_active_decode_time_preserves_overlap_after_speed_sample_eviction(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            controller = self._usage_sync_manager(root, "controller", {}, {})
+            worker = self._usage_sync_manager(root, "worker", {}, {})
+            controller.session_token_stats = {}
+            worker.session_token_stats = {}
+            controller._queue_speed_samples_save = mock.Mock()
+            worker._queue_speed_samples_save = mock.Mock()
+
+            with mock.patch("manager.time.time", return_value=1010.0):
+                controller._record_tokens("model", 100, 100, gen_time_s=10.0)
+                worker._record_tokens("model", 100, 200, gen_time_s=10.0)
+            controller.merge_token_usage_sync(worker.token_usage_sync_snapshot())
+            self.assertAlmostEqual(controller.active_decode_time_s(["model"]), 10.0)
+
+            # Evict controller's old speed sample via a disjoint 1s 1M-token request.
+            with mock.patch("manager.time.time", return_value=2001.0):
+                controller._record_tokens("model", 100, 1_000_000, gen_time_s=1.0)
+
+            self.assertEqual(
+                len(controller.token_usage_sync["origins"]["controller"]["speed_samples"]["model"]),
+                1,
+            )
+            self.assertAlmostEqual(controller.active_decode_time_s(["model"]), 11.0)
+            self.assertAlmostEqual(controller.token_stats["model"]["decode_time_s"], 11.0)
+
     def test_cluster_speed_is_independent_of_remote_wall_clock_skew(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

@@ -13683,6 +13683,7 @@ class Manager:
                             "speed_samples",
                             copy.deepcopy(getattr(self, "speed_samples", {})),
                         )
+                        local.setdefault("decode_intervals", {})
                     self._prune_usage_ledger(value)
                     return value
             except Exception:
@@ -13696,6 +13697,14 @@ class Manager:
         hourly = copy.deepcopy(getattr(self, "hourly_token_stats", {}))
         self._prune_hourly_usage(hourly)
         model_epochs = {model: [0, ""] for model in models}
+        initial_samples = copy.deepcopy(getattr(self, "speed_samples", {}))
+        initial_intervals = {
+            str(model): self._serialize_decode_intervals(
+                self._merge_intervals(self._speed_sample_intervals(samples)[0])
+            )
+            for model, samples in initial_samples.items()
+            if self._speed_sample_intervals(samples)[0]
+        }
         return {
             "version": 1,
             "epoch": [0, ""],
@@ -13706,9 +13715,8 @@ class Manager:
                     "token_stats": models,
                     "hourly_token_stats": hourly,
                     "model_epochs": model_epochs,
-                    "speed_samples": copy.deepcopy(
-                        getattr(self, "speed_samples", {})
-                    ),
+                    "speed_samples": initial_samples,
+                    "decode_intervals": initial_intervals,
                 },
             },
         }
@@ -13788,12 +13796,20 @@ class Manager:
             self.speed_samples = copy.deepcopy(
                 local_component.get("speed_samples") or {}
             )
-            intervals_map = getattr(self, "_decode_intervals", None)
-            if isinstance(intervals_map, dict):
-                local_models = set(local_component.get("token_stats") or {})
-                for tracked_model in list(intervals_map):
-                    if tracked_model not in local_models:
-                        intervals_map.pop(tracked_model, None)
+            raw_local_intervals = local_component.get("decode_intervals")
+            if isinstance(raw_local_intervals, dict):
+                self._decode_intervals = {
+                    str(model): self._normalize_decode_intervals(values)
+                    for model, values in raw_local_intervals.items()
+                    if self._normalize_decode_intervals(values)
+                }
+            else:
+                intervals_map = getattr(self, "_decode_intervals", None)
+                if isinstance(intervals_map, dict):
+                    local_models = set(local_component.get("token_stats") or {})
+                    for tracked_model in list(intervals_map):
+                        if tracked_model not in local_models:
+                            intervals_map.pop(tracked_model, None)
         for model_key, stats in aggregate.items():
             decode_time = self.active_decode_time_s([model_key])
             if decode_time > 0 or model_key in models_with_decode_time:
@@ -13822,6 +13838,7 @@ class Manager:
             "hourly_token_stats": {},
             "model_epochs": {},
             "speed_samples": {},
+            "decode_intervals": {},
         })
         global_model_epochs = ledger.setdefault("model_epochs", {})
         model_version = global_model_epochs.setdefault(model, [0, ""])
@@ -13835,6 +13852,7 @@ class Manager:
                 if isinstance(models, dict):
                     models.pop(model, None)
             component.setdefault("speed_samples", {}).pop(model, None)
+            component.setdefault("decode_intervals", {}).pop(model, None)
             intervals_map = getattr(self, "_decode_intervals", None)
             if isinstance(intervals_map, dict):
                 intervals_map.pop(model, None)
@@ -13842,6 +13860,8 @@ class Manager:
 
         sample_ended_at = ended_at if ended_at is not None else time.time()
         existing_samples = list((component.get("speed_samples") or {}).get(model) or [])
+        decode_intervals_store = component.setdefault("decode_intervals", {})
+        existing_decode_intervals = decode_intervals_store.get(model)
         local_rec = component.setdefault("token_stats", {}).setdefault(model, {})
         has_valid_gen = bool(
             isinstance(gen_time_s, (int, float))
@@ -13851,28 +13871,52 @@ class Manager:
             and completion_tokens > 0
         )
         if has_valid_gen:
+            interval_start = sample_ended_at - float(gen_time_s)
             if model_reset:
                 # Previous intervals for this model belonged to an erased epoch.
                 effective_decode_added = self._accumulate_decode_interval(
                     model,
-                    sample_ended_at - float(gen_time_s),
+                    interval_start,
                     sample_ended_at,
                     session=False,
                     existing_samples=[],
+                    existing_intervals=[],
                 )
+                prior_component_intervals: list[tuple[float, float]] = []
             elif decode_time_s is not None:
                 effective_decode_added = max(0.0, float(decode_time_s))
+                prior_component_intervals = (
+                    self._normalize_decode_intervals(existing_decode_intervals)
+                    if isinstance(existing_decode_intervals, list)
+                    else self._merge_intervals(
+                        self._speed_sample_intervals(existing_samples)[0]
+                    )
+                )
             else:
                 effective_decode_added = self._accumulate_decode_interval(
                     model,
-                    sample_ended_at - float(gen_time_s),
+                    interval_start,
                     sample_ended_at,
                     session=False,
                     existing_samples=existing_samples,
+                    existing_intervals=existing_decode_intervals,
                 )
+                prior_component_intervals = (
+                    self._normalize_decode_intervals(existing_decode_intervals)
+                    if isinstance(existing_decode_intervals, list)
+                    else self._merge_intervals(
+                        self._speed_sample_intervals(existing_samples)[0]
+                    )
+                )
+            _, merged_component_intervals = self._add_decode_interval(
+                prior_component_intervals, interval_start, sample_ended_at
+            )
+            decode_intervals_store[model] = self._serialize_decode_intervals(
+                merged_component_intervals
+            )
             if "decode_time_s" not in local_rec:
                 local_rec["decode_time_s"] = self._origin_model_decode_time_s(
-                    local_rec, existing_samples
+                    local_rec, existing_samples, existing_decode_intervals
                 )
         else:
             effective_decode_added = 0.0
@@ -13929,9 +13973,14 @@ class Manager:
         visible.setdefault("token_stats", {})
         visible.setdefault("hourly_token_stats", {})
         visible.setdefault("speed_samples", {})
+        visible.setdefault("decode_intervals", {})
         component_epochs = visible.setdefault("model_epochs", {})
         global_epochs = ledger.get("model_epochs") or {}
-        models = set(visible["token_stats"]) | set(visible["speed_samples"])
+        models = (
+            set(visible["token_stats"])
+            | set(visible["speed_samples"])
+            | set(visible["decode_intervals"])
+        )
         for hourly_models in visible["hourly_token_stats"].values():
             if isinstance(hourly_models, dict):
                 models.update(str(model) for model in hourly_models)
@@ -13942,6 +13991,7 @@ class Manager:
                 continue
             visible["token_stats"].pop(model, None)
             visible["speed_samples"].pop(model, None)
+            visible["decode_intervals"].pop(model, None)
             for hourly_models in visible["hourly_token_stats"].values():
                 if isinstance(hourly_models, dict):
                     hourly_models.pop(model, None)
@@ -13955,6 +14005,7 @@ class Manager:
     def _usage_component_models(component: dict) -> set[str]:
         models = set(str(model) for model in (component.get("token_stats") or {}))
         models.update(str(model) for model in (component.get("speed_samples") or {}))
+        models.update(str(model) for model in (component.get("decode_intervals") or {}))
         for hourly_models in (component.get("hourly_token_stats") or {}).values():
             if isinstance(hourly_models, dict):
                 models.update(str(model) for model in hourly_models)
@@ -14126,6 +14177,7 @@ class Manager:
                 "hourly_token_stats": {},
                 "model_epochs": {},
                 "speed_samples": {},
+                "decode_intervals": {},
             }
             changed = True
         if changed:
@@ -14226,7 +14278,10 @@ class Manager:
             self.speed_samples, model, completion_tokens, gen_time_s, ended_at
         )
 
-    _DECODE_INTERVAL_RETENTION_S = 86_400.0
+    # Cap disjoint merged intervals per (origin, model) independently of the
+    # 1M-token rolling speed window so ordinary speed-sample eviction never
+    # drops historical cross-model or cross-origin overlap corrections.
+    _MAX_DECODE_INTERVALS = 50_000
 
     @staticmethod
     def _merge_intervals(
@@ -14248,6 +14303,31 @@ class Manager:
             else:
                 merged.append((start, end))
         return merged
+
+    @classmethod
+    def _normalize_decode_intervals(
+        cls, raw_intervals: Any,
+    ) -> list[tuple[float, float]]:
+        if not isinstance(raw_intervals, list):
+            return []
+        parsed: list[tuple[float, float]] = []
+        for entry in raw_intervals:
+            if not isinstance(entry, (list, tuple)) or len(entry) != 2:
+                continue
+            try:
+                start = float(entry[0])
+                end = float(entry[1])
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(start) and math.isfinite(end) and end > start:
+                parsed.append((start, end))
+        return cls._merge_intervals(parsed)
+
+    @staticmethod
+    def _serialize_decode_intervals(
+        intervals: list[tuple[float, float]],
+    ) -> list[list[float]]:
+        return [[start, end] for start, end in intervals]
 
     @classmethod
     def _union_duration(cls, intervals: list[tuple[float, float]]) -> float:
@@ -14272,11 +14352,8 @@ class Manager:
             covered += min(end, b) - max(start, a)
         added = max(0.0, (end - start) - covered)
         updated = cls._merge_intervals([*merged, (start, end)])
-        if updated:
-            cutoff = updated[-1][1] - cls._DECODE_INTERVAL_RETENTION_S
-            updated = [
-                interval for interval in updated if interval[1] >= cutoff
-            ]
+        if len(updated) > cls._MAX_DECODE_INTERVALS:
+            updated = updated[-cls._MAX_DECODE_INTERVALS:]
         return added, updated
 
     @staticmethod
@@ -14310,12 +14387,17 @@ class Manager:
         return intervals, total_tokens, raw_duration
 
     @classmethod
-    def _origin_model_decode_time_s(cls, stats: Any, samples: Any) -> float:
+    def _origin_model_decode_time_s(
+        cls,
+        stats: Any,
+        samples: Any,
+        decode_intervals: Any = None,
+    ) -> float:
         """Wall-clock active decode seconds for one ``(origin, model)``.
 
         Uses tracked ``decode_time_s`` when available. For pre-upgrade records
         (or older peers) that only persisted summed ``gen_time_s``, backfills
-        from the union of persisted ``speed_samples`` intervals so overlapping
+        from persisted ``decode_intervals`` / ``speed_samples`` so overlapping
         streams are not inflated by concurrency.
         """
         if isinstance(stats, dict):
@@ -14326,6 +14408,7 @@ class Manager:
                 and math.isfinite(explicit)
             ):
                 return max(0.0, float(explicit))
+        persisted = cls._normalize_decode_intervals(decode_intervals)
         intervals, sample_tokens, sample_raw = cls._speed_sample_intervals(samples)
         raw_gen_tokens = stats.get("gen_tokens") if isinstance(stats, dict) else 0
         total_gen_tokens = (
@@ -14346,12 +14429,17 @@ class Manager:
         if intervals:
             sample_union = cls._union_duration(intervals)
             if total_gen_tokens <= 0 or sample_tokens >= total_gen_tokens:
-                return sample_union
+                return max(sample_union, cls._union_duration(persisted))
             older_raw = max(0.0, total_gen_time - sample_raw)
             overlap_ratio = (
                 min(1.0, sample_union / sample_raw) if sample_raw > 0 else 1.0
             )
-            return sample_union + older_raw * overlap_ratio
+            return max(
+                cls._union_duration(persisted),
+                sample_union + older_raw * overlap_ratio,
+            )
+        if persisted:
+            return cls._union_duration(persisted)
         return total_gen_time
 
     def _accumulate_decode_interval(
@@ -14362,6 +14450,7 @@ class Manager:
         *,
         session: bool = False,
         existing_samples: Any = None,
+        existing_intervals: Any = None,
     ) -> float:
         """Record one decode interval and return its non-overlapping wall time."""
         attr = "_session_decode_intervals" if session else "_decode_intervals"
@@ -14371,7 +14460,9 @@ class Manager:
             setattr(self, attr, intervals_map)
         merged = intervals_map.get(model)
         if merged is None:
-            if not session and existing_samples:
+            if not session and isinstance(existing_intervals, list):
+                merged = self._normalize_decode_intervals(existing_intervals)
+            elif not session and existing_samples:
                 prior, _, _ = self._speed_sample_intervals(existing_samples)
                 merged = self._merge_intervals(prior)
             else:
@@ -14383,11 +14474,13 @@ class Manager:
     def active_decode_time_s(self, models: list[str]) -> float:
         """Accumulated wall-clock seconds with >= 1 active decoding stream.
 
-        Deduplicates overlapping streams within each node (for lifetime totals
-        beyond the 1M-token sample window) and removes cross-model and
-        cross-origin overlap inside the retained interval window.
+        Deduplicates overlapping streams within each node and removes
+        cross-model and cross-origin overlap using persisted merged
+        ``decode_intervals`` (independent of the rolling 1M-token
+        ``speed_samples`` cap), falling back to ``speed_samples`` for
+        pre-upgrade origins.
         """
-        origin_pairs: list[tuple[dict, dict]] = []
+        origin_triples: list[tuple[dict, dict, dict]] = []
         ledger = getattr(self, "token_usage_sync", None)
         if isinstance(ledger, dict):
             global_epochs = ledger.get("model_epochs") or {}
@@ -14407,34 +14500,48 @@ class Manager:
                     if self._usage_version_key(component_epochs.get(model))
                     == self._usage_version_key(global_epochs.get(model))
                 }
-                origin_pairs.append((stats_map, samples_map))
+                intervals_map = {
+                    model: value
+                    for model, value in (component.get("decode_intervals") or {}).items()
+                    if self._usage_version_key(component_epochs.get(model))
+                    == self._usage_version_key(global_epochs.get(model))
+                }
+                origin_triples.append((stats_map, samples_map, intervals_map))
         if not any(
-            stats_map.get(model) or samples_map.get(model)
-            for stats_map, samples_map in origin_pairs
+            stats_map.get(model)
+            or samples_map.get(model)
+            or intervals_map.get(model)
+            for stats_map, samples_map, intervals_map in origin_triples
             for model in models
         ):
-            origin_pairs = [(
+            origin_triples = [(
                 getattr(self, "token_stats", None) or {},
                 getattr(self, "speed_samples", None) or {},
+                getattr(self, "_decode_intervals", None) or {},
             )]
 
         total_decode = 0.0
-        sample_union_sum = 0.0
+        interval_union_sum = 0.0
         combined_intervals: list[tuple[float, float]] = []
-        for stats_map, samples_map in origin_pairs:
+        for stats_map, samples_map, intervals_map in origin_triples:
             for model in models:
                 stats = stats_map.get(model)
                 samples = samples_map.get(model)
-                if not stats and not samples:
+                raw_decode_intervals = intervals_map.get(model)
+                if not stats and not samples and not raw_decode_intervals:
                     continue
-                total_decode += self._origin_model_decode_time_s(stats, samples)
-                intervals, _, _ = self._speed_sample_intervals(samples)
+                total_decode += self._origin_model_decode_time_s(
+                    stats, samples, raw_decode_intervals
+                )
+                intervals = self._normalize_decode_intervals(raw_decode_intervals)
+                if not intervals:
+                    intervals, _, _ = self._speed_sample_intervals(samples)
                 if intervals:
-                    sample_union_sum += self._union_duration(intervals)
+                    interval_union_sum += self._union_duration(intervals)
                     combined_intervals.extend(intervals)
 
         combined_union = self._union_duration(combined_intervals)
-        overlap = max(0.0, sample_union_sum - combined_union)
+        overlap = max(0.0, interval_union_sum - combined_union)
         return max(combined_union, total_decode - overlap)
 
     def rolling_generation_speed(self, models: list[str]) -> dict:
@@ -14758,6 +14865,7 @@ class Manager:
             and completion_tokens > 0
         )
         local_existing_samples = None
+        local_existing_intervals = None
         ledger = getattr(self, "token_usage_sync", None)
         if isinstance(ledger, dict):
             local_component = (ledger.get("origins") or {}).get(
@@ -14773,9 +14881,13 @@ class Manager:
                     if isinstance(intervals_map, dict):
                         intervals_map.pop(model, None)
                     local_existing_samples = []
+                    local_existing_intervals = []
                 else:
                     local_existing_samples = (
                         local_component.get("speed_samples") or {}
+                    ).get(model)
+                    local_existing_intervals = (
+                        local_component.get("decode_intervals") or {}
                     ).get(model)
         if local_existing_samples is None:
             local_existing_samples = (
@@ -14797,6 +14909,7 @@ class Manager:
                 ended_at,
                 session=False,
                 existing_samples=local_existing_samples,
+                existing_intervals=local_existing_intervals,
             )
             session_decode_added = self._accumulate_decode_interval(
                 model,
@@ -16530,6 +16643,7 @@ class Manager:
                 continue
             component["token_stats"] = {}
             component["speed_samples"] = {}
+            component["decode_intervals"] = {}
             component["revision"] = int(component.get("revision") or 0) + 1
         origins.setdefault(node_id, {
             "revision": 0,
@@ -16537,6 +16651,7 @@ class Manager:
             "hourly_token_stats": {},
             "model_epochs": {},
             "speed_samples": {},
+            "decode_intervals": {},
         })
         self.token_usage_sync = {
             "version": 1,
@@ -16566,6 +16681,7 @@ class Manager:
                 if isinstance(models, dict):
                     models.pop(model, None)
             (component.get("speed_samples") or {}).pop(model, None)
+            (component.get("decode_intervals") or {}).pop(model, None)
             component["revision"] = int(component.get("revision") or 0) + 1
         self._save_token_usage_sync()
 
@@ -23871,6 +23987,8 @@ class Manager:
                                         pp_time,
                                     )
                             yield f"{line}\n\n"
+                            if line.startswith("data:") and line[5:].strip() == "[DONE]":
+                                break
                         if latest_usage:
                             gen_time = (
                                 last_out_ts - first_out_ts

@@ -14842,6 +14842,8 @@ class Manager:
         gen_time_s: float | None = None,
         cached_tokens: int = 0,
         pp_time_s: float | None = None,
+        *,
+        ended_at: float | None = None,
     ):
         if not model:
             return
@@ -14856,7 +14858,13 @@ class Manager:
         if cached_tokens > prompt_tokens:
             cached_tokens = prompt_tokens
         hour_key = self._usage_hour_key()
-        ended_at = time.time()
+        record_ended_at = (
+            float(ended_at)
+            if isinstance(ended_at, (int, float))
+            and not isinstance(ended_at, bool)
+            and math.isfinite(ended_at)
+            else time.time()
+        )
         has_valid_gen = bool(
             isinstance(gen_time_s, (int, float))
             and not isinstance(gen_time_s, bool)
@@ -14902,11 +14910,11 @@ class Manager:
             else None
         )
         if has_valid_gen:
-            started_at = ended_at - float(gen_time_s)
+            started_at = record_ended_at - float(gen_time_s)
             lifetime_decode_added = self._accumulate_decode_interval(
                 model,
                 started_at,
-                ended_at,
+                record_ended_at,
                 session=False,
                 existing_samples=local_existing_samples,
                 existing_intervals=local_existing_intervals,
@@ -14914,7 +14922,7 @@ class Manager:
             session_decode_added = self._accumulate_decode_interval(
                 model,
                 started_at,
-                ended_at,
+                record_ended_at,
                 session=True,
             )
         else:
@@ -14928,10 +14936,12 @@ class Manager:
             gen_time_s,
             pp_time_s,
             hour_key,
-            ended_at,
+            record_ended_at,
             decode_time_s=lifetime_decode_added if has_valid_gen else None,
         )
-        self._record_speed_sample(model, completion_tokens, gen_time_s, ended_at)
+        self._record_speed_sample(
+            model, completion_tokens, gen_time_s, record_ended_at
+        )
         # Update both lifetime and session counters with the same values.
         for stats, decode_added, init_decode in (
             (self.token_stats, lifetime_decode_added, pre_aggregate_decode),
@@ -15031,6 +15041,7 @@ class Manager:
         pp_time_s: float | None = None,
         *,
         startup_benchmark: bool = False,
+        ended_at: float | None = None,
     ):
         """Record an OpenAI-style usage object {prompt_tokens, completion_tokens}.
 
@@ -15051,6 +15062,7 @@ class Manager:
             gen_time_s,
             cached_tokens=cached,
             pp_time_s=pp_time_s,
+            ended_at=ended_at,
         )
 
     @staticmethod
@@ -24000,8 +24012,14 @@ class Manager:
                                 if first_out_ts is not None
                                 else None
                             )
+                            decode_ended_at = (
+                                time.time() - max(0.0, time.monotonic() - last_out_ts)
+                                if last_out_ts is not None
+                                else None
+                            )
                             self._record_usage(
-                                key, latest_usage, gen_time, pp_time
+                                key, latest_usage, gen_time, pp_time,
+                                ended_at=decode_ended_at,
                             )
                     return
                 except Exception as e:
@@ -24370,9 +24388,15 @@ class Manager:
                             if self._usage_has_cached_prompt_tokens(latest_usage)
                             else None
                         )
+                        decode_ended_at = (
+                            time.time() - max(0.0, time.monotonic() - last_out_ts)
+                            if last_out_ts is not None
+                            else None
+                        )
                         self._record_usage(
                             key, latest_usage, gen_time, measured_pp_time,
                             startup_benchmark=startup_benchmark,
+                            ended_at=decode_ended_at,
                         )
                     return
                 except StreamNudge:

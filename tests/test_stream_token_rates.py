@@ -591,6 +591,81 @@ class VllmStreamUsageTests(unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(usage_args[2], 2.0)
         self.assertAlmostEqual(usage_args[3], 1.0)
 
+    async def test_delayed_terminal_event_anchors_decode_interval_to_last_output_chunk(self) -> None:
+        # Stream 1 decodes [1000, 1010] but its terminal [DONE] is delayed to 1020.
+        # Stream 2 decodes [1010, 1020] and finishes at 1020.
+        # Combined decode time must be 20s, not 10s.
+        usage = {
+            "prompt_tokens": 50,
+            "completion_tokens": 20,
+            "prompt_tokens_details": {"cached_tokens": 0},
+        }
+        stream1_lines = [
+            (1000.0, f"data: {json.dumps({'choices': [{'delta': {'content': 'a'}, 'token_ids': [1]}]})}"),
+            (1010.0, f"data: {json.dumps({'choices': [{'delta': {'content': 'b'}, 'token_ids': [2]}], 'usage': usage})}"),
+            (1020.0, "data: [DONE]"),
+        ]
+        stream2_lines = [
+            (1010.0, f"data: {json.dumps({'choices': [{'delta': {'content': 'c'}, 'token_ids': [3]}]})}"),
+            (1020.0, f"data: {json.dumps({'choices': [{'delta': {'content': 'd'}, 'token_ids': [4]}], 'usage': usage})}"),
+            (1020.0, "data: [DONE]"),
+        ]
+        clock = [999.0]
+
+        def make_http(timed_lines):
+            class Response:
+                status_code = 200
+
+                async def aiter_lines(self):
+                    for ts, line in timed_lines:
+                        clock[0] = ts
+                        yield line
+
+            class StreamContext:
+                async def __aenter__(self):
+                    return Response()
+
+                async def __aexit__(self, *_args):
+                    return None
+
+            class Http:
+                def stream(self, _method, _url, *, json, timeout):
+                    return StreamContext()
+
+            return Http()
+
+        instance = StreamTokenRateTests.recording_manager()
+        instance.speed_samples = {}
+        instance._record_speed_sample = Manager._record_speed_sample.__get__(instance, Manager)
+        instance._active_reqs = {}
+        instance._track_start = mock.Mock(return_value=1)
+        instance._track_output = mock.Mock()
+        instance._track_prompt_processing = mock.Mock()
+        instance._track_end = mock.Mock()
+        instance._release_inference_slot = mock.Mock()
+
+        with mock.patch.object(
+            manager_module.time, "monotonic", side_effect=lambda: clock[0],
+        ), mock.patch.object(
+            manager_module.time, "time", side_effect=lambda: clock[0],
+        ):
+            instance.http = make_http(stream1_lines)
+            _ = [chunk async for chunk in instance._vllm_stream(
+                "http://localhost/v1/chat/completions",
+                {"model": "model", "stream": True},
+                "model",
+            )]
+            clock[0] = 1009.0
+            instance.http = make_http(stream2_lines)
+            _ = [chunk async for chunk in instance._vllm_stream(
+                "http://localhost/v1/chat/completions",
+                {"model": "model", "stream": True},
+                "model",
+            )]
+
+        self.assertAlmostEqual(instance.token_stats["model"]["decode_time_s"], 20.0)
+        self.assertAlmostEqual(instance.active_decode_time_s(["model"]), 20.0)
+
 
 if __name__ == "__main__":
     unittest.main()

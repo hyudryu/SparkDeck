@@ -7,7 +7,7 @@ from collections import OrderedDict
 
 
 class PrefixAffinity:
-    def __init__(self, *, ttl=1800, capacity=4096, clock=time.monotonic):
+    def __init__(self, *, ttl=1800, capacity=16384, clock=time.monotonic):
         self.ttl = ttl
         self.capacity = capacity
         self.clock = clock
@@ -20,7 +20,7 @@ class PrefixAffinity:
         if endpoint != "chat/completions":
             return []
         messages = body.get("messages")
-        if not isinstance(messages, list) or not messages or len(messages) > 512:
+        if not isinstance(messages, list) or not messages or len(messages) > 2048:
             return []
         if any(not isinstance(message, dict) for message in messages):
             return []
@@ -48,7 +48,7 @@ class PrefixAffinity:
                 digest.update(encoded)
                 conversation |= message.get("role") in {"user", "tool", "function"}
                 keys.append((digest.hexdigest(), size if following and conversation else 0))
-            if messages[-1].get("role") in {"system", "developer"}:
+            if not conversation:
                 return []
             return keys
         except (TypeError, ValueError, RecursionError, UnicodeError):
@@ -56,9 +56,11 @@ class PrefixAffinity:
 
     def _expire(self):
         now = self.clock()
-        for key, (_, touched) in list(self.entries.items()):
-            if now - touched >= self.ttl:
-                del self.entries[key]
+        while self.entries:
+            _, (_, touched) = next(iter(self.entries.items()))
+            if now - touched < self.ttl:
+                break
+            self.entries.popitem(last=False)
 
     def lookup(self, scope, keys, candidates):
         self._expire()

@@ -66,4 +66,24 @@ def test_unsupported_or_invalid_requests_fall_back_without_affinity():
     assert PrefixAffinity.keys({"prompt": "Shared instructions"}, "completions") == []
     assert keys({"messages": [None]}) == []
     assert keys({"messages": [{"role": "system", "content": "Only instructions"}]}) == []
+    assert keys({"messages": [{"role": "system", "content": "Sys"}, {"role": "developer", "content": "Dev"}]}) == []
     assert keys(prompt("x" * (2 * 1024 * 1024))) == []
+
+
+def test_long_sessions_and_trailing_system_reminders_preserve_affinity():
+    cache = PrefixAffinity()
+    messages = [{"role": "system", "content": "Shared instructions"}]
+    for i in range(300):
+        messages.append({"role": "user", "content": f"step {i}"})
+        messages.append({"role": "assistant", "content": f"done {i}"})
+    # 601 messages (>512): still hashed and matched.
+    turn_body = {"messages": messages + [{"role": "user", "content": "step 300"}]}
+    cache.remember("model", keys(turn_body), "A")
+    followup = {
+        "messages": turn_body["messages"]
+        + [
+            {"role": "assistant", "content": "done 300"},
+            {"role": "system", "content": "Reminder: check tests before finishing"},
+        ]
+    }
+    assert cache.lookup("model", keys(followup), ["A", "B"]) == "A"

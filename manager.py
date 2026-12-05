@@ -8175,6 +8175,29 @@ class Manager:
         ], sort_keys=True)
         return affinity, scope, keys
 
+    _PREFIX_AFFINITY_MIN_LEAD = 4
+
+    @classmethod
+    def _cluster_member_max_concurrency(cls, deployment: dict) -> int | None:
+        settings = deployment.get("launch_settings")
+        if not isinstance(settings, dict) or not settings:
+            return None
+        try:
+            limit = cls._deployment_launch_controls(settings).get("max_concurrency")
+        except Exception:
+            return None
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+            return None
+        return limit
+
+    @classmethod
+    def _prefix_affinity_lead_limit(cls, minimum: int) -> int:
+        # Allow a cached member to stay sticky through normal active-stream
+        # jitter (up to 4 above a lightly loaded peer, scaling to +50% of the
+        # least-loaded peer's active count under heavy concurrency) while still
+        # bounding skew so one replica cannot absorb unboundedly more traffic.
+        return max(cls._PREFIX_AFFINITY_MIN_LEAD, (max(0, minimum) + 1) // 2)
+
     def _prefer_cluster_affinity(self, deployment, candidates, context):
         if context is None or len(candidates) < 2:
             return candidates
@@ -8184,14 +8207,13 @@ class Manager:
         preferred = targets.get(affinity.lookup(scope, keys, list(targets)))
         if preferred is None:
             return candidates
-        # A cache hint only breaks ties at minimum load: honoring it elsewhere
-        # would leave the cached member more than one request above the
-        # least-loaded one, and throughput comes from even spread. Members
-        # that do not look available (a crashed engine or a group whose
-        # worker rank is gone) sit idle at load 0 but cannot take traffic
-        # without a failed probe, so they neither lower the minimum nor take
-        # preference over the cached member. When nothing looks available,
-        # every member probes alike.
+        # Honor the cache hint while the cached member stays within the load
+        # skew budget (and is not saturated at its concurrency cap while
+        # another available member has free slots). Members that do not look
+        # available (a crashed engine or a group whose worker rank is gone)
+        # sit idle at load 0 but cannot take traffic without a failed probe, so
+        # they neither lower the minimum nor take preference over the cached
+        # member. When nothing looks available, every member probes alike.
         available = [
             m for m in candidates
             if (
@@ -8206,7 +8228,15 @@ class Manager:
         minimum = min(
             self._cluster_member_active(deployment_id, m) for m in comparison
         )
-        if self._cluster_member_active(deployment_id, preferred) > minimum:
+        preferred_active = self._cluster_member_active(deployment_id, preferred)
+        max_concurrency = self._cluster_member_max_concurrency(deployment)
+        if (
+            max_concurrency is not None
+            and preferred_active >= max_concurrency
+            and minimum < max_concurrency
+        ):
+            return candidates
+        if preferred_active - minimum >= self._prefix_affinity_lead_limit(minimum):
             return candidates
         return [preferred, *(m for m in candidates if m is not preferred)]
 

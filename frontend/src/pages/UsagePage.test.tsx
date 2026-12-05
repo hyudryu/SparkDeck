@@ -35,6 +35,7 @@ afterEach(() => {
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
   vi.useRealTimers()
+  window.localStorage.clear()
 })
 
 describe('UsagePage', () => {
@@ -149,6 +150,43 @@ describe('UsagePage', () => {
     expect(screen.getByRole('img', { name: 'Daily model token trend for the last 7 days' })).toBeInTheDocument()
     expect(fetchMock).toHaveBeenCalledWith(expect.stringContaining('/api/token-stats/hourly?start='), expect.objectContaining({ signal: expect.any(AbortSignal) }))
     expect(fetchMock).toHaveBeenCalledWith(expect.stringContaining('/api/token-stats/daily?start='), expect.objectContaining({ signal: expect.any(AbortSignal) }))
+  })
+
+  it('filters usage rows by search and hides columns chosen in the settings', async () => {
+    const twoGroups = {
+      ...summary,
+      groups: [...summary.groups, {
+        ...summary.groups[0], key: 'model:other/coder', label: 'Coder', route_target: 'other/coder', models: ['other/coder'],
+        members: [{ model: 'other/coder', alias: null, merge_group: null, routed_to: null }],
+      }],
+    }
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>().mockImplementation(async (input) => {
+      const path = String(input)
+      if (path.includes('/hourly') || path.includes('/daily')) return json([])
+      return json(twoGroups)
+    }))
+    const user = userEvent.setup()
+    render(<UsagePage />)
+
+    let table = await screen.findByRole('table', { name: 'Lifetime model usage' })
+    expect(within(table).getByText('Workload')).toBeInTheDocument()
+    expect(within(table).getByText('Coder')).toBeInTheDocument()
+    const search = screen.getByRole('searchbox', { name: 'Search usage models' })
+    await user.type(search, 'other/')
+    expect(within(table).queryByText('Workload')).not.toBeInTheDocument()
+    expect(within(table).getByText('Coder')).toBeInTheDocument()
+    await user.clear(search)
+    await user.type(search, 'missing-model')
+    expect(screen.getByText('No matching models')).toBeInTheDocument()
+    await user.clear(search)
+
+    table = screen.getByRole('table', { name: 'Lifetime model usage' })
+    expect(within(table).getByRole('columnheader', { name: 'Cost' })).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: /Columns/ }))
+    await user.click(within(screen.getByRole('group', { name: 'Visible columns' })).getByRole('checkbox', { name: 'Cost' }))
+    expect(within(table).queryByRole('columnheader', { name: 'Cost' })).not.toBeInTheDocument()
+    expect(within(table).queryByText('$1.25')).not.toBeInTheDocument()
+    expect(JSON.parse(window.localStorage.getItem('sparkdeck.usage.hiddenColumns') ?? '[]')).toEqual(['cost'])
   })
 
   it('keeps alias and erase controls connected to the existing APIs', async () => {

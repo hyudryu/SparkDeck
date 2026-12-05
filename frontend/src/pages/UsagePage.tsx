@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent } from 'react'
-import { ArrowDown, ArrowRight, ArrowUp, ArrowUpDown, ChevronDown, ChevronRight, Pencil, RefreshCw, Square, Trash2, X } from 'lucide-react'
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent, type ReactNode } from 'react'
+import { ArrowDown, ArrowRight, ArrowUp, ArrowUpDown, ChevronDown, ChevronRight, Pencil, RefreshCw, Search, SlidersHorizontal, Square, Trash2, X } from 'lucide-react'
 import { api } from '../api/client'
 import type { DailyUsagePoint, UsageCounters, UsageGroup, UsageMember, UsagePricing, UsageSummary } from '../api/types'
 import { Button, EmptyState, ErrorState, LoadingState, PageHeader, Panel } from '../components/ui'
@@ -56,6 +56,49 @@ function sortValue(row: UsageGroup, key: SortKey): string | number {
   if (key === 'speed') return row.speed?.tok_s ?? -1
   if (key === 'cost') return row.total_cost
   return Number(row.stats[key] ?? 0)
+}
+
+const usageColumns: Array<{ key: SortKey; label: string; width: string; hideable: boolean }> = [
+  { key: 'model', label: 'Model / alias', width: 'minmax(180px, 1.5fr)', hideable: false },
+  { key: 'input', label: 'Input miss', width: 'minmax(78px, .65fr)', hideable: true },
+  { key: 'cached', label: 'Cache hit', width: 'minmax(78px, .65fr)', hideable: true },
+  { key: 'output', label: 'Output', width: 'minmax(78px, .65fr)', hideable: true },
+  { key: 'requests', label: 'Requests', width: 'minmax(78px, .65fr)', hideable: true },
+  { key: 'speed', label: 'Avg speed', width: 'minmax(112px, .9fr)', hideable: true },
+  { key: 'cost', label: 'Cost', width: 'minmax(80px, .65fr)', hideable: true },
+]
+const hiddenColumnsStorageKey = 'sparkdeck.usage.hiddenColumns'
+const speedDescription = 'Aggregate decode throughput: output tokens per second while this model was generating, summed across concurrent requests and nodes, over the most recent output window. Prefill time is excluded.'
+
+export function loadHiddenUsageColumns(): Set<SortKey> {
+  try {
+    const stored: unknown = JSON.parse(window.localStorage.getItem(hiddenColumnsStorageKey) ?? '[]')
+    if (!Array.isArray(stored)) return new Set()
+    return new Set(usageColumns.filter((column) => column.hideable && stored.includes(column.key)).map((column) => column.key))
+  } catch {
+    return new Set()
+  }
+}
+
+export function filterUsageRows(rows: UsageGroup[], query: string) {
+  const terms = query.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean)
+  if (!terms.length) return rows
+  return rows.filter((row) => {
+    const haystack = [row.label, row.merge_group, row.route_target, ...row.models, ...row.members.flatMap((member) => [member.model, member.alias, member.routed_to])]
+      .filter(Boolean).join('\n').toLocaleLowerCase()
+    return terms.every((term) => haystack.includes(term))
+  })
+}
+
+function usageCell(row: UsageGroup, key: SortKey): ReactNode {
+  const estimated = row.stats.estimated_cached ? '~' : ''
+  if (key === 'model') return <div role="cell" data-label="Model / alias" key={key}><strong>{row.label}</strong><small>{row.merge_group ? `${row.models.length} merged models` : row.route_target ?? row.models[0]}</small></div>
+  if (key === 'input') return <div role="cell" data-label="Input miss" key={key}><strong>{estimated}{formatTokens(inputMisses(row))}</strong></div>
+  if (key === 'cached') return <div role="cell" data-label="Cache hit" key={key}><strong>{estimated}{formatTokens(row.stats.cached)}</strong><small>{row.stats.estimated_cached ? `${formatTokens(row.stats.measured_cached)} measured` : 'Measured reuse'}</small></div>
+  if (key === 'output') return <div role="cell" data-label="Output" key={key}><strong>{formatTokens(row.stats.output)}</strong><small>{formatDuration(row.stats.gen_time_s)} decode</small></div>
+  if (key === 'requests') return <div role="cell" data-label="Requests" key={key}>{formatTokens(row.stats.requests)}</div>
+  if (key === 'speed') return <div role="cell" data-label="Avg speed" key={key} title={speedDescription}><strong>{row.speed?.tok_s == null ? '--' : `${row.speed.tok_s.toFixed(1)} tok/s`}</strong><small>{row.speed?.legacy ? 'Legacy lifetime average' : row.speed?.tokens ? `Aggregate · last ${formatTokens(row.speed.tokens)} output` : 'No speed samples'}</small></div>
+  return <div role="cell" data-label="Cost" key={key}><strong>{formatCost(row.total_cost)}</strong><small>{row.cost_estimated ? 'Includes cache estimate' : 'Recorded pricing'}</small></div>
 }
 
 function usageStreaks(points: DailyUsagePoint[]) {
@@ -236,11 +279,29 @@ export function UsagePage() {
   const [meterError, setMeterError] = useState<string>()
   const meterStopping = useRef(false)
   const [sortKey, setSortKey] = useState<SortKey>('output'); const [sortAscending, setSortAscending] = useState(false)
+  const [search, setSearch] = useState(''); const [hiddenColumns, setHiddenColumns] = useState<Set<SortKey>>(loadHiddenUsageColumns); const [columnsOpen, setColumnsOpen] = useState(false)
+  const columnsMenu = useRef<HTMLDivElement>(null)
   const [expanded, setExpanded] = useState<Set<string>>(new Set()); const [editing, setEditing] = useState<UsageMember>()
   const [alias, setAlias] = useState(''); const [mergeGroup, setMergeGroup] = useState(''); const [routeTo, setRouteTo] = useState(''); const [busy, setBusy] = useState<string>()
   const [routeSource, setRouteSource] = useState(''); const [routeDestination, setRouteDestination] = useState('')
   const [actionError, setActionError] = useState<string>(); const [routeError, setRouteError] = useState<string>(); const [notice, setNotice] = useState<string>()
   const rows = useMemo(() => [...(summary.data?.groups ?? [])].sort((left, right) => { const a = sortValue(left, sortKey); const b = sortValue(right, sortKey); const result = typeof a === 'string' ? a.localeCompare(String(b), undefined, { numeric: true, sensitivity: 'base' }) : Number(a) - Number(b); return (result || left.key.localeCompare(right.key)) * (sortAscending ? 1 : -1) }), [sortAscending, sortKey, summary.data?.groups])
+  const filteredRows = useMemo(() => filterUsageRows(rows, search), [rows, search])
+  const visibleColumns = usageColumns.filter((column) => !hiddenColumns.has(column.key))
+  const columnTemplate = [...visibleColumns.map((column) => column.width), '50px'].join(' ')
+  const toggleColumn = (key: SortKey) => setHiddenColumns((current) => {
+    const next = new Set(current)
+    if (next.has(key)) next.delete(key); else next.add(key)
+    try { window.localStorage.setItem(hiddenColumnsStorageKey, JSON.stringify([...next])) } catch { /* Storage unavailable: keep the in-memory choice. */ }
+    return next
+  })
+  useEffect(() => {
+    if (!columnsOpen) return
+    const close = (event: MouseEvent) => { if (!columnsMenu.current?.contains(event.target as Node)) setColumnsOpen(false) }
+    const escape = (event: KeyboardEvent) => { if (event.key === 'Escape') setColumnsOpen(false) }
+    document.addEventListener('mousedown', close); document.addEventListener('keydown', escape)
+    return () => { document.removeEventListener('mousedown', close); document.removeEventListener('keydown', escape) }
+  }, [columnsOpen])
   const totals = useMemo(() => rows.reduce((value, row) => ({ input: value.input + inputMisses(row), cached: value.cached + Number(row.stats.cached || 0), output: value.output + Number(row.stats.output || 0), requests: value.requests + Number(row.stats.requests || 0), cost: value.cost + Number(row.total_cost || 0) }), { input: 0, cached: 0, output: 0, requests: 0, cost: 0 }), [rows])
   const daily = useMemo(() => analysis.data?.daily ?? [], [analysis.data?.daily]); const streaks = usageStreaks(daily); const peak = Math.max(0, ...daily.map((point) => totalTokens(point)))
   const meter = useMemo(() => usageMeterDifference(meterCurrent, meterBaseline), [meterBaseline, meterCurrent])
@@ -353,9 +414,9 @@ export function UsagePage() {
       <div className="usage-time-heading"><h2>Time range</h2><div className="segmented-control" aria-label="Usage time range"><button aria-pressed={range === 7} onClick={() => setRange(7)}>Last 7 days</button><button aria-pressed={range === 30} onClick={() => setRange(30)}>Last 30 days</button></div></div>
       <Panel className="usage-trend-panel"><div className="usage-panel-heading"><div><h2>Daily token trend</h2><p>Input and output tokens by model</p></div></div><TrendChart points={daily} range={range} /></Panel>
       <Panel className="usage-share-panel"><div className="usage-panel-heading"><div><h2>Model usage</h2><p>Lifetime token share by model or alias</p></div></div><ModelShare rows={rows} /></Panel>
-      <div className="section-heading"><div><h2>Detailed accounting</h2><p>Aliases, merge groups, and routing rules affect display only; raw counters remain intact.</p></div></div>
-      {!rows.length ? <EmptyState title="No token usage recorded" description="Run a model through any paired SparkDeck node to begin collecting cluster lifetime counters." /> : <Panel className="table-panel usage-table-panel"><div className="responsive-table usage-table" role="table" aria-label="Lifetime model usage"><div className="table-row table-header" role="row">{([['model', 'Model / alias'], ['input', 'Input miss'], ['cached', 'Cache hit'], ['output', 'Output'], ['requests', 'Requests'], ['speed', 'Avg speed'], ['cost', 'Cost']] as Array<[SortKey, string]>).map(([key, label]) => <button role="columnheader" key={key} onClick={() => setSort(key)} aria-sort={sortKey === key ? (sortAscending ? 'ascending' : 'descending') : 'none'}>{label}<span aria-hidden="true">{sortKey === key ? (sortAscending ? <ArrowUp size={12} /> : <ArrowDown size={12} />) : <ArrowUpDown size={12} />}</span></button>)}<span role="columnheader">Details</span></div>
-        {rows.map((row) => { const open = expanded.has(row.key); return <div className="usage-row-group" key={row.key}><div className="table-row" role="row"><div role="cell" data-label="Model / alias"><strong>{row.label}</strong><small>{row.merge_group ? `${row.models.length} merged models` : row.route_target ?? row.models[0]}</small></div><div role="cell" data-label="Input miss"><strong>{row.stats.estimated_cached ? '~' : ''}{formatTokens(inputMisses(row))}</strong></div><div role="cell" data-label="Cache hit"><strong>{row.stats.estimated_cached ? '~' : ''}{formatTokens(row.stats.cached)}</strong><small>{row.stats.estimated_cached ? `${formatTokens(row.stats.measured_cached)} measured` : 'Measured reuse'}</small></div><div role="cell" data-label="Output"><strong>{formatTokens(row.stats.output)}</strong><small>{formatDuration(row.stats.gen_time_s)} decode</small></div><div role="cell" data-label="Requests">{formatTokens(row.stats.requests)}</div><div role="cell" data-label="Avg speed"><strong>{row.speed?.tok_s == null ? '--' : `${row.speed.tok_s.toFixed(1)} tok/s`}</strong><small>{row.speed?.legacy ? 'Legacy lifetime average' : row.speed?.tokens ? `Last ${formatTokens(row.speed.tokens)} output` : 'No speed samples'}</small></div><div role="cell" data-label="Cost"><strong>{formatCost(row.total_cost)}</strong><small>{row.cost_estimated ? 'Includes cache estimate' : 'Recorded pricing'}</small></div><div role="cell" data-label="Details" className="row-actions"><Button variant="tertiary" aria-expanded={open} aria-label={`${open ? 'Hide' : 'Show'} details for ${row.label}`} onClick={() => setExpanded((current) => { const next = new Set(current); if (next.has(row.key)) next.delete(row.key); else next.add(row.key); return next })}>{open ? <ChevronDown size={15} /> : <ChevronRight size={15} />}</Button></div></div>
+      <div className="section-heading usage-accounting-heading"><div><h2>Detailed accounting</h2><p>Aliases, merge groups, and routing rules affect display only; raw counters remain intact.</p></div><div className="usage-table-tools"><label className="usage-search"><Search size={14} aria-hidden="true" /><input type="search" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Filter models" aria-label="Search usage models" /></label><div className="usage-columns-menu" ref={columnsMenu}><Button type="button" aria-expanded={columnsOpen} aria-haspopup="true" onClick={() => setColumnsOpen((open) => !open)}><SlidersHorizontal size={14} aria-hidden="true" /> Columns</Button>{columnsOpen && <div className="usage-columns-popover" role="group" aria-label="Visible columns">{usageColumns.filter((column) => column.hideable).map((column) => <label key={column.key}><input type="checkbox" checked={!hiddenColumns.has(column.key)} onChange={() => toggleColumn(column.key)} />{column.label}</label>)}</div>}</div></div></div>
+      {!rows.length ? <EmptyState title="No token usage recorded" description="Run a model through any paired SparkDeck node to begin collecting cluster lifetime counters." /> : !filteredRows.length ? <EmptyState title="No matching models" description="No usage rows match this search." /> : <Panel className="table-panel usage-table-panel"><div className="responsive-table usage-table" role="table" aria-label="Lifetime model usage" style={{ '--usage-columns': columnTemplate } as CSSProperties}><div className="table-row table-header" role="row">{visibleColumns.map(({ key, label }) => <button role="columnheader" key={key} title={key === 'speed' ? speedDescription : undefined} onClick={() => setSort(key)} aria-sort={sortKey === key ? (sortAscending ? 'ascending' : 'descending') : 'none'}>{label}<span aria-hidden="true">{sortKey === key ? (sortAscending ? <ArrowUp size={12} /> : <ArrowDown size={12} />) : <ArrowUpDown size={12} />}</span></button>)}<span role="columnheader">Details</span></div>
+        {filteredRows.map((row) => { const open = expanded.has(row.key); return <div className="usage-row-group" key={row.key}><div className="table-row" role="row">{visibleColumns.map((column) => usageCell(row, column.key))}<div role="cell" data-label="Details" className="row-actions"><Button variant="tertiary" aria-expanded={open} aria-label={`${open ? 'Hide' : 'Show'} details for ${row.label}`} onClick={() => setExpanded((current) => { const next = new Set(current); if (next.has(row.key)) next.delete(row.key); else next.add(row.key); return next })}>{open ? <ChevronDown size={15} /> : <ChevronRight size={15} />}</Button></div></div>
           {open && <div className="usage-members" aria-label={`Models in ${row.label}`}>{row.members.map((member) => <UsageMemberDetails key={member.model} member={member} busy={busy} onEdit={() => beginEdit(member)} onErase={() => void erase(member.model)} onSavePricing={(pricing) => savePricing(member, pricing)} />)}</div>}</div> })}</div></Panel>}
       <Panel className="usage-routing-panel" aria-labelledby="usage-routing-title"><div className="usage-panel-heading"><div><h2 id="usage-routing-title">Model routing rules</h2><p>Combine one model's accounting into another without changing the underlying counters.</p></div></div>
         <form className="usage-routing-form" aria-label="Add model routing rule" onSubmit={(event) => void saveRoute(event)}><label className="field"><span>Source model</span><select value={routeSource} disabled={busy?.startsWith('route:')} onChange={(event) => { const source = event.target.value; setRouteSource(source); setRouteDestination(summary.data?.routing_rules?.[source] ?? ''); setRouteError(undefined) }}><option value="">Select a model</option>{routeModels.map((model) => <option key={model} value={model}>{model}</option>)}</select></label><label className="field"><span>Destination model</span><select value={routeDestination} onChange={(event) => { setRouteDestination(event.target.value); setRouteError(undefined) }} disabled={!routeSource || busy?.startsWith('route:')}><option value="">Select a model</option>{routeModels.filter((model) => model !== routeSource).map((model) => <option key={model} value={model}>{model}</option>)}</select></label><Button type="submit" variant="primary" disabled={!routeSource || !routeDestination || routeSource === routeDestination || busy?.startsWith('route:')}>{summary.data?.routing_rules?.[routeSource] ? 'Update rule' : 'Add rule'}</Button></form>

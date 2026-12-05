@@ -422,10 +422,13 @@ h2 { font-size: 18px; line-height: 1.35; font-weight: 600; letter-spacing: -0.01
 .usage-metrics .panel { min-width: 0; padding: 14px; }.usage-metrics span, .usage-metrics small { display: block; color: var(--text-secondary); font-size: 11px; }.usage-metrics strong { display: block; margin: 9px 0 3px; font-size: 22px; font-weight: 600; letter-spacing: -.02em; overflow-wrap: anywhere; }
 .usage-table-panel { overflow-x: auto; }
 .usage-table { min-width: 900px; }
-.usage-table .table-row { grid-template-columns: minmax(180px, 1.5fr) repeat(4, minmax(78px, .65fr)) minmax(112px, .9fr) minmax(80px, .65fr) 50px; }
+.usage-table .table-row { grid-template-columns: var(--usage-columns, minmax(180px, 1.5fr) repeat(4, minmax(78px, .65fr)) minmax(112px, .9fr) minmax(80px, .65fr) 50px); }
 .usage-table .table-header button { min-width: 0; display: flex; align-items: center; justify-content: space-between; gap: 4px; padding: 0; color: inherit; background: none; border: 0; font: inherit; letter-spacing: inherit; text-align: left; text-transform: inherit; cursor: pointer; }.usage-table .table-header button span { display: grid; flex: 0 0 auto; color: var(--text-tertiary); }
 .usage-row-group { border-bottom: 1px solid var(--border-subtle); }.usage-row-group:last-child { border-bottom: 0; }.usage-row-group > .table-row { border-bottom: 0; }
 .usage-members { display: grid; gap: 7px; padding: 0 16px 14px; }
+.section-heading.usage-accounting-heading { align-items: center; flex-wrap: wrap; }.section-heading > .usage-table-tools { display: flex; align-items: center; gap: 8px; }
+.usage-search { min-width: 0; min-height: 34px; display: flex; align-items: center; gap: 6px; padding: 0 10px; color: var(--text-tertiary); background: var(--bg-surface); border: 1px solid var(--border-subtle); border-radius: 8px; }.usage-search:focus-within { border-color: var(--text-tertiary); }.usage-search input { width: 200px; min-width: 0; padding: 0; color: var(--text-primary); background: transparent; border: 0; outline: 0; font: inherit; font-size: 12px; }
+.usage-columns-menu { position: relative; }.usage-columns-popover { position: absolute; top: calc(100% + 6px); right: 0; z-index: 20; min-width: 180px; display: grid; gap: 2px; padding: 8px; background: var(--bg-surface); border: 1px solid var(--border-subtle); border-radius: 10px; box-shadow: 0 8px 24px rgba(0, 0, 0, .18); }.usage-columns-popover label { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 6px; font-size: 12px; cursor: pointer; }.usage-columns-popover label:hover { background: var(--bg-subtle); }
 .usage-member { min-width: 0; display: grid; grid-template-columns: minmax(160px, .8fr) minmax(480px, 2fr); align-items: start; gap: 14px; padding: 12px; background: var(--bg-subtle); border-radius: 8px; }.usage-member > div:first-child { min-width: 0; display: grid; gap: 2px; }.usage-member code { color: var(--text-secondary); font-size: 11px; overflow-wrap: anywhere; }.usage-member .row-actions { gap: 6px; flex: 0 0 auto; }
 .usage-member-controls { min-width: 0; display: grid; gap: 8px; }.usage-member-controls > .row-actions { justify-content: flex-end; }
 .usage-pricing-form { min-width: 0; display: grid; gap: 8px; }.usage-pricing-fields { display: grid; grid-template-columns: repeat(3, minmax(110px, 1fr)); gap: 8px; }.usage-pricing-fields .field { gap: 4px; }.usage-pricing-fields input { width: 100%; min-width: 0; }.usage-pricing-actions { display: flex; align-items: center; justify-content: space-between; gap: 12px; }.usage-pricing-actions small { color: var(--text-secondary); font-size: 11px; }
@@ -692,6 +695,7 @@ h2 { font-size: 18px; line-height: 1.35; font-weight: 600; letter-spacing: -0.01
   .usage-row-group { border: 0; }
   .usage-table .table-row { grid-template-columns: 1fr 1fr; }
   .usage-members { padding: 0 0 9px; }
+  .section-heading > .usage-table-tools { width: 100%; }.usage-search { flex: 1; min-height: 44px; }.usage-search input { width: 100%; }
   .usage-member { grid-template-columns: 1fr; }.usage-member .row-actions { width: 100%; justify-content: flex-start; }.usage-pricing-fields { grid-template-columns: 1fr; }.usage-pricing-actions { align-items: flex-start; flex-direction: column; }.usage-pricing-actions .button { width: 100%; }
   .usage-range-panel { grid-template-columns: 1fr; gap: 16px; }
   .modal-backdrop { align-items: end; padding: 0; }.modal { width: 100%; max-height: calc(100dvh - 24px); padding: 20px 16px calc(20px + env(safe-area-inset-bottom)); border-radius: 14px 14px 0 0; }

@@ -764,4 +764,53 @@ describe('UsagePage', () => {
     expect(screen.queryByLabelText('Source IP')).not.toBeInTheDocument()
     expect(screen.queryByRole('heading', { name: 'IP routing rules' })).not.toBeInTheDocument()
   })
+
+  it('displays deduplicated decode_time_s instead of summed gen_time_s and formats boundaries cleanly', async () => {
+    const concurrentSummary = {
+      ...summary,
+      groups: [
+        {
+          ...summary.groups[0],
+          key: 'model:org/concurrent',
+          label: 'Concurrent Model',
+          route_target: 'org/concurrent',
+          models: ['org/concurrent'],
+          members: [{ model: 'org/concurrent', alias: 'Concurrent Model', merge_group: null, routed_to: null }],
+          stats: {
+            ...summary.groups[0].stats,
+            output: 160_000,
+            gen_tokens: 160_000,
+            gen_time_s: 7680,
+            decode_time_s: 480,
+          },
+        },
+        {
+          ...summary.groups[0],
+          key: 'model:org/boundary',
+          label: 'Boundary Model',
+          route_target: 'org/boundary',
+          models: ['org/boundary'],
+          members: [{ model: 'org/boundary', alias: 'Boundary Model', merge_group: null, routed_to: null }],
+          stats: {
+            ...summary.groups[0].stats,
+            output: 1000,
+            gen_tokens: 1000,
+            gen_time_s: 59.98,
+            decode_time_s: 59.98,
+          },
+        },
+      ],
+    }
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>().mockImplementation(async (input) => {
+      const path = String(input)
+      if (path.includes('/api/token-stats/hourly') || path.includes('/api/token-stats/daily')) return json([])
+      return json(concurrentSummary)
+    }))
+    render(<UsagePage />)
+
+    const table = await screen.findByRole('table', { name: 'Lifetime model usage' })
+    expect(within(table).getByText('8.0 min decode')).toBeInTheDocument()
+    expect(within(table).queryByText('2.1 hr decode')).not.toBeInTheDocument()
+    expect(within(table).getByText('1.0 min decode')).toBeInTheDocument()
+  })
 })

@@ -22,9 +22,9 @@ function daysAgo(days: number) {
 function formatTokens(value = 0) { return Intl.NumberFormat('en', { notation: Math.abs(value) >= 10_000 ? 'compact' : 'standard', maximumFractionDigits: 1 }).format(value) }
 function formatCost(value = 0) { return value > 0 ? new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 2 }).format(value) : '--' }
 function formatDuration(seconds = 0) {
-  if (!seconds) return '--'
-  if (seconds < 60) return `${seconds.toFixed(1)} s`
-  if (seconds < 3600) return `${(seconds / 60).toFixed(1)} min`
+  if (!Number.isFinite(seconds) || seconds <= 0) return '--'
+  if (seconds < 59.95) return `${seconds.toFixed(1)} s`
+  if (seconds < 3597) return `${(seconds / 60).toFixed(1)} min`
   return `${(seconds / 3600).toFixed(1)} hr`
 }
 function inputMisses(row: UsageGroup) { return Math.max(0, Number(row.stats.input_miss ?? row.stats.input - row.stats.cached)) }
@@ -68,6 +68,7 @@ const usageColumns: Array<{ key: SortKey; label: string; width: string; hideable
   { key: 'cost', label: 'Cost', width: 'minmax(80px, .65fr)', hideable: true },
 ]
 const hiddenColumnsStorageKey = 'sparkdeck.usage.hiddenColumns'
+const decodeTimeDescription = 'Active wall-clock decode time while at least one stream was generating output. Overlapping streams are not double-counted; prefill time is excluded.'
 const speedDescription = 'Aggregate decode throughput: output tokens per second while this model was generating, summed across concurrent requests and nodes, over the most recent output window. Prefill time is excluded.'
 
 export function loadHiddenUsageColumns(): Set<SortKey> {
@@ -95,7 +96,7 @@ function usageCell(row: UsageGroup, key: SortKey): ReactNode {
   if (key === 'model') return <div role="cell" data-label="Model / alias" key={key}><strong>{row.label}</strong><small>{row.merge_group ? `${row.models.length} merged models` : row.route_target ?? row.models[0]}</small></div>
   if (key === 'input') return <div role="cell" data-label="Input miss" key={key}><strong>{estimated}{formatTokens(inputMisses(row))}</strong></div>
   if (key === 'cached') return <div role="cell" data-label="Cache hit" key={key}><strong>{estimated}{formatTokens(row.stats.cached)}</strong><small>{row.stats.estimated_cached ? `${formatTokens(row.stats.measured_cached)} measured` : 'Measured reuse'}</small></div>
-  if (key === 'output') return <div role="cell" data-label="Output" key={key}><strong>{formatTokens(row.stats.output)}</strong><small>{formatDuration(row.stats.gen_time_s)} decode</small></div>
+  if (key === 'output') return <div role="cell" data-label="Output" key={key} title={decodeTimeDescription}><strong>{formatTokens(row.stats.output)}</strong><small>{formatDuration(row.stats.decode_time_s ?? row.stats.gen_time_s)} decode</small></div>
   if (key === 'requests') return <div role="cell" data-label="Requests" key={key}>{formatTokens(row.stats.requests)}</div>
   if (key === 'speed') return <div role="cell" data-label="Avg speed" key={key} title={speedDescription}><strong>{row.speed?.tok_s == null ? '--' : `${row.speed.tok_s.toFixed(1)} tok/s`}</strong><small>{row.speed?.legacy ? 'Legacy lifetime average' : row.speed?.tokens ? `Aggregate · last ${formatTokens(row.speed.tokens)} output` : 'No speed samples'}</small></div>
   return <div role="cell" data-label="Cost" key={key}><strong>{formatCost(row.total_cost)}</strong><small>{row.cost_estimated ? 'Includes cache estimate' : 'Recorded pricing'}</small></div>

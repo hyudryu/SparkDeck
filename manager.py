@@ -997,6 +997,11 @@ class Manager:
         self.speed_samples: dict[str, list[dict]] = self._load_speed_samples()
         self._speed_samples_version = 0
         self._speed_samples_flush_task: asyncio.Task | None = None
+        # Recent disjoint wall-clock decode intervals per model so overlapping
+        # streams accumulate real wall-clock decode time once instead of
+        # summing per-stream durations.
+        self._decode_intervals: dict[str, list[tuple[float, float]]] = {}
+        self._session_decode_intervals: dict[str, list[tuple[float, float]]] = {}
         # Session token counters — same shape as token_stats but NOT
         # persisted. Tracks tokens served since the controller started (or
         # since the last session reset). The topbar widget shows these; the
@@ -13678,6 +13683,7 @@ class Manager:
                             "speed_samples",
                             copy.deepcopy(getattr(self, "speed_samples", {})),
                         )
+                        local.setdefault("decode_intervals", {})
                     self._prune_usage_ledger(value)
                     return value
             except Exception:
@@ -13691,6 +13697,14 @@ class Manager:
         hourly = copy.deepcopy(getattr(self, "hourly_token_stats", {}))
         self._prune_hourly_usage(hourly)
         model_epochs = {model: [0, ""] for model in models}
+        initial_samples = copy.deepcopy(getattr(self, "speed_samples", {}))
+        initial_intervals = {
+            str(model): self._serialize_decode_intervals(
+                self._merge_intervals(self._speed_sample_intervals(samples)[0])
+            )
+            for model, samples in initial_samples.items()
+            if self._speed_sample_intervals(samples)[0]
+        }
         return {
             "version": 1,
             "epoch": [0, ""],
@@ -13701,9 +13715,8 @@ class Manager:
                     "token_stats": models,
                     "hourly_token_stats": hourly,
                     "model_epochs": model_epochs,
-                    "speed_samples": copy.deepcopy(
-                        getattr(self, "speed_samples", {})
-                    ),
+                    "speed_samples": initial_samples,
+                    "decode_intervals": initial_intervals,
                 },
             },
         }
@@ -13737,6 +13750,7 @@ class Manager:
         hourly: dict[str, dict[str, dict]] = {}
         current_model_epochs = ledger.get("model_epochs") or {}
         origins = ledger.get("origins") or {}
+        models_with_decode_time: set[str] = set()
         for component in origins.values():
             if not isinstance(component, dict):
                 continue
@@ -13746,7 +13760,14 @@ class Manager:
                     self._usage_version_key(current_model_epochs.get(model))
                 ):
                     continue
-                self._sum_usage_records(aggregate.setdefault(str(model), {}), stats)
+                model_key = str(model)
+                self._sum_usage_records(aggregate.setdefault(model_key, {}), stats)
+                if (
+                    isinstance(stats, dict)
+                    and isinstance(stats.get("decode_time_s"), (int, float))
+                    and not isinstance(stats.get("decode_time_s"), bool)
+                ):
+                    models_with_decode_time.add(model_key)
             for hour_key, models in (
                 component.get("hourly_token_stats") or {}
             ).items():
@@ -13758,7 +13779,16 @@ class Manager:
                     ):
                         continue
                     hour = hourly.setdefault(str(hour_key), {})
-                    self._sum_usage_records(hour.setdefault(str(model), {}), stats)
+                    target = hour.setdefault(str(model), {})
+                    self._sum_usage_records(target, stats)
+                    if (
+                        isinstance(stats, dict)
+                        and isinstance(stats.get("decode_time_s"), (int, float))
+                        and not isinstance(stats.get("decode_time_s"), bool)
+                    ):
+                        target["decode_time_s"] = target.get("decode_time_s", 0.0) + max(
+                            0.0, float(stats["decode_time_s"])
+                        )
         self.token_stats = aggregate
         self.hourly_token_stats = hourly
         local_component = origins.get(self._local_usage_node_id())
@@ -13766,6 +13796,24 @@ class Manager:
             self.speed_samples = copy.deepcopy(
                 local_component.get("speed_samples") or {}
             )
+            raw_local_intervals = local_component.get("decode_intervals")
+            if isinstance(raw_local_intervals, dict):
+                self._decode_intervals = {
+                    str(model): self._normalize_decode_intervals(values)
+                    for model, values in raw_local_intervals.items()
+                    if self._normalize_decode_intervals(values)
+                }
+            else:
+                intervals_map = getattr(self, "_decode_intervals", None)
+                if isinstance(intervals_map, dict):
+                    local_models = set(local_component.get("token_stats") or {})
+                    for tracked_model in list(intervals_map):
+                        if tracked_model not in local_models:
+                            intervals_map.pop(tracked_model, None)
+        for model_key, stats in aggregate.items():
+            decode_time = self.active_decode_time_s([model_key])
+            if decode_time > 0 or model_key in models_with_decode_time:
+                stats["decode_time_s"] = decode_time
 
     def _record_local_synced_tokens(
         self,
@@ -13777,6 +13825,7 @@ class Manager:
         pp_time_s: float | None,
         hour_key: str,
         ended_at: float | None = None,
+        decode_time_s: float | None = None,
     ) -> bool:
         ledger = getattr(self, "token_usage_sync", None)
         if not isinstance(ledger, dict):
@@ -13789,44 +13838,115 @@ class Manager:
             "hourly_token_stats": {},
             "model_epochs": {},
             "speed_samples": {},
+            "decode_intervals": {},
         })
         global_model_epochs = ledger.setdefault("model_epochs", {})
         model_version = global_model_epochs.setdefault(model, [0, ""])
         component_epochs = component.setdefault("model_epochs", {})
-        if self._usage_version_key(component_epochs.get(model)) != (
+        model_reset = self._usage_version_key(component_epochs.get(model)) != (
             self._usage_version_key(model_version)
-        ):
+        )
+        if model_reset:
             component.setdefault("token_stats", {})[model] = {}
             for models in component.setdefault("hourly_token_stats", {}).values():
                 if isinstance(models, dict):
                     models.pop(model, None)
             component.setdefault("speed_samples", {}).pop(model, None)
+            component.setdefault("decode_intervals", {}).pop(model, None)
+            intervals_map = getattr(self, "_decode_intervals", None)
+            if isinstance(intervals_map, dict):
+                intervals_map.pop(model, None)
             component_epochs[model] = list(model_version)
 
-        def add(rec: dict) -> None:
+        sample_ended_at = ended_at if ended_at is not None else time.time()
+        existing_samples = list((component.get("speed_samples") or {}).get(model) or [])
+        decode_intervals_store = component.setdefault("decode_intervals", {})
+        existing_decode_intervals = decode_intervals_store.get(model)
+        local_rec = component.setdefault("token_stats", {}).setdefault(model, {})
+        has_valid_gen = bool(
+            isinstance(gen_time_s, (int, float))
+            and not isinstance(gen_time_s, bool)
+            and math.isfinite(gen_time_s)
+            and gen_time_s > 0
+            and completion_tokens > 0
+        )
+        if has_valid_gen:
+            interval_start = sample_ended_at - float(gen_time_s)
+            if model_reset:
+                # Previous intervals for this model belonged to an erased epoch.
+                effective_decode_added = self._accumulate_decode_interval(
+                    model,
+                    interval_start,
+                    sample_ended_at,
+                    session=False,
+                    existing_samples=[],
+                    existing_intervals=[],
+                )
+                prior_component_intervals: list[tuple[float, float]] = []
+            elif decode_time_s is not None:
+                effective_decode_added = max(0.0, float(decode_time_s))
+                prior_component_intervals = (
+                    self._normalize_decode_intervals(existing_decode_intervals)
+                    if isinstance(existing_decode_intervals, list)
+                    else self._merge_intervals(
+                        self._speed_sample_intervals(existing_samples)[0]
+                    )
+                )
+            else:
+                effective_decode_added = self._accumulate_decode_interval(
+                    model,
+                    interval_start,
+                    sample_ended_at,
+                    session=False,
+                    existing_samples=existing_samples,
+                    existing_intervals=existing_decode_intervals,
+                )
+                prior_component_intervals = (
+                    self._normalize_decode_intervals(existing_decode_intervals)
+                    if isinstance(existing_decode_intervals, list)
+                    else self._merge_intervals(
+                        self._speed_sample_intervals(existing_samples)[0]
+                    )
+                )
+            _, merged_component_intervals = self._add_decode_interval(
+                prior_component_intervals, interval_start, sample_ended_at
+            )
+            decode_intervals_store[model] = self._serialize_decode_intervals(
+                merged_component_intervals
+            )
+            if "decode_time_s" not in local_rec:
+                local_rec["decode_time_s"] = self._origin_model_decode_time_s(
+                    local_rec, existing_samples, existing_decode_intervals
+                )
+        else:
+            effective_decode_added = 0.0
+
+        def add(rec: dict, *, track_decode: bool) -> None:
             rec["input"] = rec.get("input", 0) + prompt_tokens
             rec["output"] = rec.get("output", 0) + completion_tokens
             rec["cached"] = rec.get("cached", 0) + cached_tokens
             rec["requests"] = rec.get("requests", 0) + 1
-            if gen_time_s and gen_time_s > 0 and completion_tokens > 0:
+            if has_valid_gen:
                 rec["gen_tokens"] = rec.get("gen_tokens", 0) + completion_tokens
                 rec["gen_time_s"] = rec.get("gen_time_s", 0.0) + gen_time_s
+                if track_decode:
+                    rec["decode_time_s"] = rec.get("decode_time_s", 0.0) + effective_decode_added
             pp_tokens = max(0, prompt_tokens - cached_tokens)
             if pp_time_s and pp_time_s > 0 and pp_tokens > 0:
                 rec["pp_tokens"] = rec.get("pp_tokens", 0) + pp_tokens
                 rec["pp_time_s"] = rec.get("pp_time_s", 0.0) + pp_time_s
 
-        add(component.setdefault("token_stats", {}).setdefault(model, {}))
+        add(local_rec, track_decode=True)
         hour = component.setdefault("hourly_token_stats", {}).setdefault(
             hour_key, {}
         )
-        add(hour.setdefault(model, {}))
+        add(hour.setdefault(model, {}), track_decode=True)
         self._append_speed_sample(
             component.setdefault("speed_samples", {}),
             model,
             completion_tokens,
             gen_time_s,
-            ended_at,
+            sample_ended_at,
         )
         prune_aggregate = self._prune_usage_ledger(ledger)
         component["revision"] = int(component.get("revision") or 0) + 1
@@ -13853,9 +13973,14 @@ class Manager:
         visible.setdefault("token_stats", {})
         visible.setdefault("hourly_token_stats", {})
         visible.setdefault("speed_samples", {})
+        visible.setdefault("decode_intervals", {})
         component_epochs = visible.setdefault("model_epochs", {})
         global_epochs = ledger.get("model_epochs") or {}
-        models = set(visible["token_stats"]) | set(visible["speed_samples"])
+        models = (
+            set(visible["token_stats"])
+            | set(visible["speed_samples"])
+            | set(visible["decode_intervals"])
+        )
         for hourly_models in visible["hourly_token_stats"].values():
             if isinstance(hourly_models, dict):
                 models.update(str(model) for model in hourly_models)
@@ -13866,6 +13991,7 @@ class Manager:
                 continue
             visible["token_stats"].pop(model, None)
             visible["speed_samples"].pop(model, None)
+            visible["decode_intervals"].pop(model, None)
             for hourly_models in visible["hourly_token_stats"].values():
                 if isinstance(hourly_models, dict):
                     hourly_models.pop(model, None)
@@ -13879,6 +14005,7 @@ class Manager:
     def _usage_component_models(component: dict) -> set[str]:
         models = set(str(model) for model in (component.get("token_stats") or {}))
         models.update(str(model) for model in (component.get("speed_samples") or {}))
+        models.update(str(model) for model in (component.get("decode_intervals") or {}))
         for hourly_models in (component.get("hourly_token_stats") or {}).values():
             if isinstance(hourly_models, dict):
                 models.update(str(model) for model in hourly_models)
@@ -14001,6 +14128,9 @@ class Manager:
         if remote_epoch > local_epoch:
             self.token_usage_sync = copy.deepcopy(remote)
             local = self.token_usage_sync
+            intervals_map = getattr(self, "_decode_intervals", None)
+            if isinstance(intervals_map, dict):
+                intervals_map.clear()
             changed = True
         elif remote_epoch < local_epoch:
             if changed:
@@ -14047,6 +14177,7 @@ class Manager:
                 "hourly_token_stats": {},
                 "model_epochs": {},
                 "speed_samples": {},
+                "decode_intervals": {},
             }
             changed = True
         if changed:
@@ -14146,6 +14277,272 @@ class Manager:
         self._append_speed_sample(
             self.speed_samples, model, completion_tokens, gen_time_s, ended_at
         )
+
+    # Cap disjoint merged intervals per (origin, model) independently of the
+    # 1M-token rolling speed window so ordinary speed-sample eviction never
+    # drops historical cross-model or cross-origin overlap corrections.
+    _MAX_DECODE_INTERVALS = 50_000
+
+    @staticmethod
+    def _merge_intervals(
+        intervals: list[tuple[float, float]],
+    ) -> list[tuple[float, float]]:
+        valid = sorted(
+            (float(start), float(end))
+            for start, end in intervals
+            if math.isfinite(start) and math.isfinite(end) and end > start
+        )
+        if not valid:
+            return []
+        merged: list[tuple[float, float]] = [valid[0]]
+        for start, end in valid[1:]:
+            prev_start, prev_end = merged[-1]
+            if start <= prev_end:
+                if end > prev_end:
+                    merged[-1] = (prev_start, end)
+            else:
+                merged.append((start, end))
+        return merged
+
+    @classmethod
+    def _normalize_decode_intervals(
+        cls, raw_intervals: Any,
+    ) -> list[tuple[float, float]]:
+        if not isinstance(raw_intervals, list):
+            return []
+        parsed: list[tuple[float, float]] = []
+        for entry in raw_intervals:
+            if not isinstance(entry, (list, tuple)) or len(entry) != 2:
+                continue
+            try:
+                start = float(entry[0])
+                end = float(entry[1])
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(start) and math.isfinite(end) and end > start:
+                parsed.append((start, end))
+        return cls._merge_intervals(parsed)
+
+    @staticmethod
+    def _serialize_decode_intervals(
+        intervals: list[tuple[float, float]],
+    ) -> list[list[float]]:
+        return [[start, end] for start, end in intervals]
+
+    @classmethod
+    def _union_duration(cls, intervals: list[tuple[float, float]]) -> float:
+        return sum(end - start for start, end in cls._merge_intervals(intervals))
+
+    @classmethod
+    def _add_decode_interval(
+        cls,
+        merged: list[tuple[float, float]],
+        start: float,
+        end: float,
+    ) -> tuple[float, list[tuple[float, float]]]:
+        """Add ``[start, end]`` to sorted disjoint intervals, returning the new time."""
+        if not (math.isfinite(start) and math.isfinite(end) and end > start):
+            return 0.0, merged
+        covered = 0.0
+        for a, b in merged:
+            if b <= start:
+                continue
+            if a >= end:
+                break
+            covered += min(end, b) - max(start, a)
+        added = max(0.0, (end - start) - covered)
+        updated = cls._merge_intervals([*merged, (start, end)])
+        if len(updated) > cls._MAX_DECODE_INTERVALS:
+            updated = updated[-cls._MAX_DECODE_INTERVALS:]
+        return added, updated
+
+    @staticmethod
+    def _speed_sample_intervals(
+        samples: Any,
+    ) -> tuple[list[tuple[float, float]], float, float]:
+        """Extract valid ``(started_at, ended_at)`` intervals, tokens, and raw sum."""
+        intervals: list[tuple[float, float]] = []
+        total_tokens = 0.0
+        raw_duration = 0.0
+        if not isinstance(samples, list):
+            return intervals, total_tokens, raw_duration
+        for raw in samples:
+            if not isinstance(raw, dict):
+                continue
+            try:
+                tokens = float(raw.get("tokens") or 0)
+                started_at = float(raw.get("started_at"))
+                ended_at = float(raw.get("ended_at"))
+            except (AttributeError, TypeError, ValueError):
+                continue
+            if (
+                not (math.isfinite(tokens) and math.isfinite(started_at) and math.isfinite(ended_at))
+                or tokens <= 0
+                or ended_at <= started_at
+            ):
+                continue
+            intervals.append((started_at, ended_at))
+            total_tokens += tokens
+            raw_duration += ended_at - started_at
+        return intervals, total_tokens, raw_duration
+
+    @classmethod
+    def _origin_model_decode_time_s(
+        cls,
+        stats: Any,
+        samples: Any,
+        decode_intervals: Any = None,
+    ) -> float:
+        """Wall-clock active decode seconds for one ``(origin, model)``.
+
+        Uses tracked ``decode_time_s`` when available. For pre-upgrade records
+        (or older peers) that only persisted summed ``gen_time_s``, backfills
+        from persisted ``decode_intervals`` / ``speed_samples`` so overlapping
+        streams are not inflated by concurrency.
+        """
+        if isinstance(stats, dict):
+            explicit = stats.get("decode_time_s")
+            if (
+                isinstance(explicit, (int, float))
+                and not isinstance(explicit, bool)
+                and math.isfinite(explicit)
+            ):
+                return max(0.0, float(explicit))
+        persisted = cls._normalize_decode_intervals(decode_intervals)
+        intervals, sample_tokens, sample_raw = cls._speed_sample_intervals(samples)
+        raw_gen_tokens = stats.get("gen_tokens") if isinstance(stats, dict) else 0
+        total_gen_tokens = (
+            max(0.0, float(raw_gen_tokens))
+            if isinstance(raw_gen_tokens, (int, float))
+            and not isinstance(raw_gen_tokens, bool)
+            and math.isfinite(raw_gen_tokens)
+            else 0.0
+        )
+        raw_gen_time = stats.get("gen_time_s") if isinstance(stats, dict) else 0
+        total_gen_time = (
+            max(0.0, float(raw_gen_time))
+            if isinstance(raw_gen_time, (int, float))
+            and not isinstance(raw_gen_time, bool)
+            and math.isfinite(raw_gen_time)
+            else 0.0
+        )
+        if intervals:
+            sample_union = cls._union_duration(intervals)
+            if total_gen_tokens <= 0 or sample_tokens >= total_gen_tokens:
+                return max(sample_union, cls._union_duration(persisted))
+            older_raw = max(0.0, total_gen_time - sample_raw)
+            overlap_ratio = (
+                min(1.0, sample_union / sample_raw) if sample_raw > 0 else 1.0
+            )
+            return max(
+                cls._union_duration(persisted),
+                sample_union + older_raw * overlap_ratio,
+            )
+        if persisted:
+            return cls._union_duration(persisted)
+        return total_gen_time
+
+    def _accumulate_decode_interval(
+        self,
+        model: str,
+        started_at: float,
+        ended_at: float,
+        *,
+        session: bool = False,
+        existing_samples: Any = None,
+        existing_intervals: Any = None,
+    ) -> float:
+        """Record one decode interval and return its non-overlapping wall time."""
+        attr = "_session_decode_intervals" if session else "_decode_intervals"
+        intervals_map = getattr(self, attr, None)
+        if not isinstance(intervals_map, dict):
+            intervals_map = {}
+            setattr(self, attr, intervals_map)
+        merged = intervals_map.get(model)
+        if merged is None:
+            if not session and isinstance(existing_intervals, list):
+                merged = self._normalize_decode_intervals(existing_intervals)
+            elif not session and existing_samples:
+                prior, _, _ = self._speed_sample_intervals(existing_samples)
+                merged = self._merge_intervals(prior)
+            else:
+                merged = []
+        added, updated = self._add_decode_interval(merged, started_at, ended_at)
+        intervals_map[model] = updated
+        return added
+
+    def active_decode_time_s(self, models: list[str]) -> float:
+        """Accumulated wall-clock seconds with >= 1 active decoding stream.
+
+        Deduplicates overlapping streams within each node and removes
+        cross-model and cross-origin overlap using persisted merged
+        ``decode_intervals`` (independent of the rolling 1M-token
+        ``speed_samples`` cap), falling back to ``speed_samples`` for
+        pre-upgrade origins.
+        """
+        origin_triples: list[tuple[dict, dict, dict]] = []
+        ledger = getattr(self, "token_usage_sync", None)
+        if isinstance(ledger, dict):
+            global_epochs = ledger.get("model_epochs") or {}
+            for component in (ledger.get("origins") or {}).values():
+                if not isinstance(component, dict):
+                    continue
+                component_epochs = component.get("model_epochs") or {}
+                stats_map = {
+                    model: value
+                    for model, value in (component.get("token_stats") or {}).items()
+                    if self._usage_version_key(component_epochs.get(model))
+                    == self._usage_version_key(global_epochs.get(model))
+                }
+                samples_map = {
+                    model: value
+                    for model, value in (component.get("speed_samples") or {}).items()
+                    if self._usage_version_key(component_epochs.get(model))
+                    == self._usage_version_key(global_epochs.get(model))
+                }
+                intervals_map = {
+                    model: value
+                    for model, value in (component.get("decode_intervals") or {}).items()
+                    if self._usage_version_key(component_epochs.get(model))
+                    == self._usage_version_key(global_epochs.get(model))
+                }
+                origin_triples.append((stats_map, samples_map, intervals_map))
+        if not any(
+            stats_map.get(model)
+            or samples_map.get(model)
+            or intervals_map.get(model)
+            for stats_map, samples_map, intervals_map in origin_triples
+            for model in models
+        ):
+            origin_triples = [(
+                getattr(self, "token_stats", None) or {},
+                getattr(self, "speed_samples", None) or {},
+                getattr(self, "_decode_intervals", None) or {},
+            )]
+
+        total_decode = 0.0
+        interval_union_sum = 0.0
+        combined_intervals: list[tuple[float, float]] = []
+        for stats_map, samples_map, intervals_map in origin_triples:
+            for model in models:
+                stats = stats_map.get(model)
+                samples = samples_map.get(model)
+                raw_decode_intervals = intervals_map.get(model)
+                if not stats and not samples and not raw_decode_intervals:
+                    continue
+                total_decode += self._origin_model_decode_time_s(
+                    stats, samples, raw_decode_intervals
+                )
+                intervals = self._normalize_decode_intervals(raw_decode_intervals)
+                if not intervals:
+                    intervals, _, _ = self._speed_sample_intervals(samples)
+                if intervals:
+                    interval_union_sum += self._union_duration(intervals)
+                    combined_intervals.extend(intervals)
+
+        combined_union = self._union_duration(combined_intervals)
+        overlap = max(0.0, interval_union_sum - combined_union)
+        return max(combined_union, total_decode - overlap)
 
     def rolling_generation_speed(self, models: list[str]) -> dict:
         """Aggregate per-origin decode rates without comparing host clocks.
@@ -14445,6 +14842,8 @@ class Manager:
         gen_time_s: float | None = None,
         cached_tokens: int = 0,
         pp_time_s: float | None = None,
+        *,
+        ended_at: float | None = None,
     ):
         if not model:
             return
@@ -14459,7 +14858,76 @@ class Manager:
         if cached_tokens > prompt_tokens:
             cached_tokens = prompt_tokens
         hour_key = self._usage_hour_key()
-        ended_at = time.time()
+        record_ended_at = (
+            float(ended_at)
+            if isinstance(ended_at, (int, float))
+            and not isinstance(ended_at, bool)
+            and math.isfinite(ended_at)
+            else time.time()
+        )
+        has_valid_gen = bool(
+            isinstance(gen_time_s, (int, float))
+            and not isinstance(gen_time_s, bool)
+            and math.isfinite(gen_time_s)
+            and gen_time_s > 0
+            and completion_tokens > 0
+        )
+        local_existing_samples = None
+        local_existing_intervals = None
+        ledger = getattr(self, "token_usage_sync", None)
+        if isinstance(ledger, dict):
+            local_component = (ledger.get("origins") or {}).get(
+                self._local_usage_node_id()
+            )
+            if isinstance(local_component, dict):
+                global_epoch = (ledger.get("model_epochs") or {}).get(model)
+                local_epoch = (local_component.get("model_epochs") or {}).get(model)
+                if self._usage_version_key(local_epoch) != self._usage_version_key(
+                    global_epoch
+                ):
+                    intervals_map = getattr(self, "_decode_intervals", None)
+                    if isinstance(intervals_map, dict):
+                        intervals_map.pop(model, None)
+                    local_existing_samples = []
+                    local_existing_intervals = []
+                else:
+                    local_existing_samples = (
+                        local_component.get("speed_samples") or {}
+                    ).get(model)
+                    local_existing_intervals = (
+                        local_component.get("decode_intervals") or {}
+                    ).get(model)
+        if local_existing_samples is None:
+            local_existing_samples = (
+                getattr(self, "speed_samples", None) or {}
+            ).get(model)
+        existing_stats = self.token_stats.get(model)
+        pre_aggregate_decode = (
+            self.active_decode_time_s([model])
+            if has_valid_gen
+            and isinstance(existing_stats, dict)
+            and "decode_time_s" not in existing_stats
+            else None
+        )
+        if has_valid_gen:
+            started_at = record_ended_at - float(gen_time_s)
+            lifetime_decode_added = self._accumulate_decode_interval(
+                model,
+                started_at,
+                record_ended_at,
+                session=False,
+                existing_samples=local_existing_samples,
+                existing_intervals=local_existing_intervals,
+            )
+            session_decode_added = self._accumulate_decode_interval(
+                model,
+                started_at,
+                record_ended_at,
+                session=True,
+            )
+        else:
+            lifetime_decode_added = 0.0
+            session_decode_added = 0.0
         prune_aggregate = self._record_local_synced_tokens(
             model,
             prompt_tokens,
@@ -14468,11 +14936,17 @@ class Manager:
             gen_time_s,
             pp_time_s,
             hour_key,
-            ended_at,
+            record_ended_at,
+            decode_time_s=lifetime_decode_added if has_valid_gen else None,
         )
-        self._record_speed_sample(model, completion_tokens, gen_time_s, ended_at)
+        self._record_speed_sample(
+            model, completion_tokens, gen_time_s, record_ended_at
+        )
         # Update both lifetime and session counters with the same values.
-        for stats in (self.token_stats, self.session_token_stats):
+        for stats, decode_added, init_decode in (
+            (self.token_stats, lifetime_decode_added, pre_aggregate_decode),
+            (self.session_token_stats, session_decode_added, None),
+        ):
             rec = stats.setdefault(model, {})
             rec["input"] = rec.get("input", 0) + prompt_tokens
             rec["output"] = rec.get("output", 0) + completion_tokens
@@ -14480,9 +14954,15 @@ class Manager:
             rec["requests"] = rec.get("requests", 0) + 1
             # Only count requests with a measured decode window towards the
             # average speed, so prefill time never dilutes it.
-            if gen_time_s and gen_time_s > 0 and completion_tokens > 0:
+            if has_valid_gen:
+                if init_decode is not None and "decode_time_s" not in rec:
+                    rec["decode_time_s"] = init_decode
                 rec["gen_tokens"] = rec.get("gen_tokens", 0) + completion_tokens
-                rec["gen_time_s"] = rec.get("gen_time_s", 0.0) + gen_time_s
+                rec["gen_time_s"] = rec.get("gen_time_s", 0.0) + float(gen_time_s)
+                if stats is self.token_stats and isinstance(ledger, dict):
+                    rec["decode_time_s"] = self.active_decode_time_s([model])
+                else:
+                    rec["decode_time_s"] = rec.get("decode_time_s", 0.0) + decode_added
             pp_tokens = max(0, prompt_tokens - cached_tokens)
             if pp_time_s and pp_time_s > 0 and pp_tokens > 0:
                 rec["pp_tokens"] = rec.get("pp_tokens", 0) + pp_tokens
@@ -14493,9 +14973,10 @@ class Manager:
         hrec["output"] = hrec.get("output", 0) + completion_tokens
         hrec["cached"] = hrec.get("cached", 0) + cached_tokens
         hrec["requests"] = hrec.get("requests", 0) + 1
-        if gen_time_s and gen_time_s > 0 and completion_tokens > 0:
+        if has_valid_gen:
             hrec["gen_tokens"] = hrec.get("gen_tokens", 0) + completion_tokens
             hrec["gen_time_s"] = hrec.get("gen_time_s", 0.0) + gen_time_s
+            hrec["decode_time_s"] = hrec.get("decode_time_s", 0.0) + lifetime_decode_added
         pp_tokens = max(0, prompt_tokens - cached_tokens)
         if pp_time_s and pp_time_s > 0 and pp_tokens > 0:
             hrec["pp_tokens"] = hrec.get("pp_tokens", 0) + pp_tokens
@@ -14560,6 +15041,7 @@ class Manager:
         pp_time_s: float | None = None,
         *,
         startup_benchmark: bool = False,
+        ended_at: float | None = None,
     ):
         """Record an OpenAI-style usage object {prompt_tokens, completion_tokens}.
 
@@ -14580,6 +15062,7 @@ class Manager:
             gen_time_s,
             cached_tokens=cached,
             pp_time_s=pp_time_s,
+            ended_at=ended_at,
         )
 
     @staticmethod
@@ -14630,16 +15113,23 @@ class Manager:
             thinking = bool(
                 delta.get("reasoning_content") or delta.get("reasoning")
             )
-            output = bool(delta.get("content") or ch.get("text"))
+            output = bool(
+                delta.get("content")
+                or delta.get("tool_calls")
+                or delta.get("function_call")
+                or ch.get("text")
+            )
             token_ids = ch.get("token_ids")
             count = len(token_ids) if isinstance(token_ids, list) else 0
             if count == 0 and (thinking or output):
                 count = 1
             # Reasoning and visible content normally arrive in separate
             # chunks. If a backend combines them, count the ids once.
+            # Tool-call or buffered parser chunks can carry token_ids even
+            # before delta content flushes; count those as output decode too.
             if thinking:
                 thinking_tokens += count
-            elif output:
+            elif output or count > 0:
                 output_tokens += count
         return thinking_tokens, output_tokens
 
@@ -15831,6 +16321,9 @@ class Manager:
                 for member in row["members"]
                 if member.get("routed_to")
             ]
+            row["stats"]["decode_time_s"] = self.active_decode_time_s(
+                row["models"]
+            )
             speed = self.rolling_generation_speed(row["models"])
             # Existing installations have lifetime speed totals but no
             # interval samples until this version records its first request.
@@ -16162,6 +16655,7 @@ class Manager:
                 continue
             component["token_stats"] = {}
             component["speed_samples"] = {}
+            component["decode_intervals"] = {}
             component["revision"] = int(component.get("revision") or 0) + 1
         origins.setdefault(node_id, {
             "revision": 0,
@@ -16169,6 +16663,7 @@ class Manager:
             "hourly_token_stats": {},
             "model_epochs": {},
             "speed_samples": {},
+            "decode_intervals": {},
         })
         self.token_usage_sync = {
             "version": 1,
@@ -16198,6 +16693,7 @@ class Manager:
                 if isinstance(models, dict):
                     models.pop(model, None)
             (component.get("speed_samples") or {}).pop(model, None)
+            (component.get("decode_intervals") or {}).pop(model, None)
             component["revision"] = int(component.get("revision") or 0) + 1
         self._save_token_usage_sync()
 
@@ -16206,6 +16702,9 @@ class Manager:
         self.token_stats = {}
         self.speed_samples = {}
         self.usage_cache_estimates = {}
+        intervals_map = getattr(self, "_decode_intervals", None)
+        if isinstance(intervals_map, dict):
+            intervals_map.clear()
         # Ensure an in-flight batched snapshot notices the reset and follows
         # up with the empty state after its current write completes.
         self._speed_samples_version = getattr(
@@ -16235,6 +16734,10 @@ class Manager:
         self.token_stats.pop(model_key, None)
         self.session_token_stats.pop(model_key, None)
         self.speed_samples.pop(model_key, None)
+        for attr in ("_decode_intervals", "_session_decode_intervals"):
+            intervals_map = getattr(self, attr, None)
+            if isinstance(intervals_map, dict):
+                intervals_map.pop(model_key, None)
         self.usage_aliases.pop(model_key, None)
         self.usage_merge_groups.pop(model_key, None)
         usage_pricing = getattr(self, "usage_pricing", None)
@@ -16270,6 +16773,9 @@ class Manager:
     def reset_session_token_stats(self) -> dict:
         """Clear only the session counters (not the persisted lifetime stats)."""
         self.session_token_stats = {}
+        intervals_map = getattr(self, "_session_decode_intervals", None)
+        if isinstance(intervals_map, dict):
+            intervals_map.clear()
         return self.get_token_stats()
 
     # ─── hourly token stats (for Usage → Analysis charts) ──────
@@ -23358,6 +23864,20 @@ class Manager:
         host = self.settings.get("llama_server_host") or "127.0.0.1"
         return f"http://{host}:{self._llama_port}"
 
+    @staticmethod
+    def _llama_response_timings(
+        data: Any,
+    ) -> tuple[float | None, float | None]:
+        """Extract ``(gen_time_s, pp_time_s)`` from llama-server ``timings``."""
+        timings = data.get("timings") if isinstance(data, dict) else None
+        if not isinstance(timings, dict):
+            return None, None
+        def _ms_to_s(value: Any) -> float | None:
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+                return float(value) / 1000.0
+            return None
+        return _ms_to_s(timings.get("predicted_ms")), _ms_to_s(timings.get("prompt_ms"))
+
     async def _unsloth_chat(self, model: str, body: dict, stream: bool,
                             cancel: asyncio.Event | None = None, *,
                             caller_ip: str | None = None):
@@ -23376,7 +23896,8 @@ class Manager:
                 )
                 r.raise_for_status()
                 data = r.json()
-                self._record_usage(key, data.get("usage"))
+                gen_time, pp_time = self._llama_response_timings(data)
+                self._record_usage(key, data.get("usage"), gen_time, pp_time)
                 return data
             finally:
                 self._track_end(rid)
@@ -23399,7 +23920,8 @@ class Manager:
                 )
                 r.raise_for_status()
                 data = r.json()
-                self._record_usage(key, data.get("usage"))
+                gen_time, pp_time = self._llama_response_timings(data)
+                self._record_usage(key, data.get("usage"), gen_time, pp_time)
                 return data
             finally:
                 self._track_end(rid)
@@ -23441,6 +23963,7 @@ class Manager:
                             return
                         first_out_ts = None
                         last_out_ts = None
+                        latest_usage = None
                         async for line in self._aiter_lines_cancellable(r, cancel):
                             if not line:
                                 continue
@@ -23460,11 +23983,7 @@ class Manager:
                                 last_out_ts = now
                             usage = self._usage_from_sse_line(line)
                             if usage:
-                                gen_time = (
-                                    last_out_ts - first_out_ts
-                                    if first_out_ts is not None
-                                    else None
-                                )
+                                latest_usage = usage
                                 pp_time = (
                                     first_out_ts - attempt_started_at
                                     if first_out_ts is not None
@@ -23479,10 +23998,29 @@ class Manager:
                                         prompt_tokens - cached_tokens,
                                         pp_time,
                                     )
-                                self._record_usage(
-                                    key, usage, gen_time, pp_time
-                                )
                             yield f"{line}\n\n"
+                            if line.startswith("data:") and line[5:].strip() == "[DONE]":
+                                break
+                        if latest_usage:
+                            gen_time = (
+                                last_out_ts - first_out_ts
+                                if first_out_ts is not None
+                                else None
+                            )
+                            pp_time = (
+                                first_out_ts - attempt_started_at
+                                if first_out_ts is not None
+                                else None
+                            )
+                            decode_ended_at = (
+                                time.time() - max(0.0, time.monotonic() - last_out_ts)
+                                if last_out_ts is not None
+                                else None
+                            )
+                            self._record_usage(
+                                key, latest_usage, gen_time, pp_time,
+                                ended_at=decode_ended_at,
+                            )
                     return
                 except Exception as e:
                     yield f"data: {json.dumps({'error': {'message': str(e), 'type': 'upstream_error'}})}\n\n"
@@ -23850,9 +24388,15 @@ class Manager:
                             if self._usage_has_cached_prompt_tokens(latest_usage)
                             else None
                         )
+                        decode_ended_at = (
+                            time.time() - max(0.0, time.monotonic() - last_out_ts)
+                            if last_out_ts is not None
+                            else None
+                        )
                         self._record_usage(
                             key, latest_usage, gen_time, measured_pp_time,
                             startup_benchmark=startup_benchmark,
+                            ended_at=decode_ended_at,
                         )
                     return
                 except StreamNudge:

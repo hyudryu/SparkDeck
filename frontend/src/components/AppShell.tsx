@@ -90,6 +90,10 @@ export function AppShell({
   const themeInteractedRef = useRef(false)
   const location = useLocation()
   const current = navigation.find((item) => (item.end ? location.pathname === '/' : location.pathname.startsWith(item.to)))
+  // Derive the visible mode during render so the outage screen (or any
+  // non-chat route) never paints a full-window frame before the reset effect
+  // below clears the stored state.
+  const fullscreenActive = chatFullscreen && controllerAvailable && location.pathname.startsWith('/chat')
 
   useEffect(() => setDrawerOpen(false), [location.pathname])
 
@@ -261,7 +265,7 @@ export function AppShell({
   }
 
   return (
-    <div className={`app-shell ${collapsed ? 'sidebar-collapsed' : ''}${chatFullscreen ? ' chat-fullscreen' : ''}`}>
+    <div className={`app-shell ${collapsed ? 'sidebar-collapsed' : ''}${fullscreenActive ? ' chat-fullscreen' : ''}`}>
       <a className="skip-link" href="#main-content">Skip to content</a>
       <aside className={`sidebar ${drawerOpen ? 'drawer-open' : ''}`} aria-label="Primary navigation">
         <div className="brand-row">
@@ -337,7 +341,7 @@ export function AppShell({
           </header>
         </div>
         <main id="main-content" className="main-content" tabIndex={-1}>
-          <ChatFullscreenContext.Provider value={{ fullscreen: chatFullscreen, setFullscreen: setChatFullscreen }}>
+          <ChatFullscreenContext.Provider value={{ fullscreen: fullscreenActive, setFullscreen: setChatFullscreen }}>
             {children}
           </ChatFullscreenContext.Provider>
         </main>

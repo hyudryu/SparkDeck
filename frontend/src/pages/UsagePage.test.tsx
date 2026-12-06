@@ -937,4 +937,51 @@ describe('UsagePage', () => {
       { key: `model:${base} [fp8]`, label: 'nvidia/GLM-5.3-Flash-FP4-Local (fp8)', value: 700 },
     ])
   })
+
+  it('disambiguates colliding snapshot revisions in accounting rows and model share', async () => {
+    const revA = '/cache/hub/models--org--repo/snapshots/11111111aaaa [fp8]'
+    const revB = '/cache/hub/models--org--repo/snapshots/22222222bbbb [fp8]'
+    const collidingSummary = {
+      models: {
+        [revA]: { input: 1000, cached: 0, output: 500, requests: 2, gen_time_s: 10 },
+        [revB]: { input: 600, cached: 0, output: 300, requests: 1, gen_time_s: 6 },
+      },
+      total: { input: 1600, cached: 0, output: 800, requests: 3 },
+      groups: [
+        {
+          ...summary.groups[0],
+          key: `model:${revA}`,
+          label: 'org/repo',
+          route_target: revA,
+          models: [revA],
+          members: [{ model: revA, alias: null, merge_group: null, routed_to: null }],
+          stats: { ...summary.groups[0].stats, input: 1000, input_miss: 1000, cached: 0, output: 500, requests: 2 },
+        },
+        {
+          ...summary.groups[0],
+          key: `model:${revB}`,
+          label: 'org/repo',
+          route_target: revB,
+          models: [revB],
+          members: [{ model: revB, alias: null, merge_group: null, routed_to: null }],
+          stats: { ...summary.groups[0].stats, input: 600, input_miss: 600, cached: 0, output: 300, requests: 1 },
+        },
+      ],
+    }
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>().mockImplementation(async (input) => {
+      const path = String(input)
+      if (path.includes('/api/token-stats/hourly') || path.includes('/api/token-stats/daily')) return json([])
+      return json(collidingSummary)
+    }))
+    render(<UsagePage />)
+
+    const table = await screen.findByRole('table', { name: 'Lifetime model usage' })
+    expect(within(table).getAllByText('org/repo')).toHaveLength(2)
+    expect(within(table).getByText('fp8 · 11111111')).toBeInTheDocument()
+    expect(within(table).getByText('fp8 · 22222222')).toBeInTheDocument()
+    expect(modelShareItems(collidingSummary.groups)).toEqual([
+      { key: `model:${revA}`, label: 'org/repo (fp8) · 11111111', value: 1500 },
+      { key: `model:${revB}`, label: 'org/repo (fp8) · 22222222', value: 900 },
+    ])
+  })
 })

@@ -984,4 +984,69 @@ describe('UsagePage', () => {
       { key: `model:${revB}`, label: 'org/repo (fp8) · 22222222', value: 900 },
     ])
   })
+
+  it('sorts accounting rows numerically by Output tokens independently of Cache hit', async () => {
+    const unsortedSummary = {
+      models: {
+        'org/high-cache-low-out': { input: 7_000_000_000, cached: 6_800_000_000, output: 22_900_000, requests: 53_300 },
+        'org/mid-cache-high-out': { input: 3_300_000_000, cached: 2_800_000_000, output: 132_000_000, requests: 163_500 },
+        'org/top-both': { input: 19_700_000_000, cached: 18_500_000_000, output: 153_100_000, requests: 190_900 },
+      },
+      total: { input: 30_000_000_000, cached: 28_100_000_000, output: 308_000_000, requests: 407_700 },
+      groups: [
+        {
+          ...summary.groups[0],
+          key: 'model:org/high-cache-low-out',
+          label: 'High Cache Low Out',
+          route_target: 'org/high-cache-low-out',
+          models: ['org/high-cache-low-out'],
+          members: [],
+          stats: { ...summary.groups[0].stats, input: 7_000_000_000, input_miss: 200_000_000, cached: 6_800_000_000, output: 22_900_000, requests: 53_300 },
+        },
+        {
+          ...summary.groups[0],
+          key: 'model:org/mid-cache-high-out',
+          label: 'Mid Cache High Out',
+          route_target: 'org/mid-cache-high-out',
+          models: ['org/mid-cache-high-out'],
+          members: [],
+          stats: { ...summary.groups[0].stats, input: 3_300_000_000, input_miss: 500_000_000, cached: 2_800_000_000, output: 132_000_000, requests: 163_500 },
+        },
+        {
+          ...summary.groups[0],
+          key: 'model:org/top-both',
+          label: 'Top Both',
+          route_target: 'org/top-both',
+          models: ['org/top-both'],
+          members: [],
+          stats: { ...summary.groups[0].stats, input: 19_700_000_000, input_miss: 1_200_000_000, cached: 18_500_000_000, output: 153_100_000, requests: 190_900 },
+        },
+      ],
+    }
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>().mockImplementation(async (input) => {
+      const path = String(input)
+      if (path.includes('/api/token-stats/hourly') || path.includes('/api/token-stats/daily')) return json([])
+      return json(unsortedSummary)
+    }))
+    const user = userEvent.setup()
+    render(<UsagePage />)
+
+    const table = await screen.findByRole('table', { name: 'Lifetime model usage' })
+    const rowOrder = () => [...table.querySelectorAll('.usage-row-group > .table-row [data-label="Model / alias"] strong')].map((node) => node.textContent)
+
+    expect(within(table).getByRole('columnheader', { name: 'Output' })).toHaveAttribute('aria-sort', 'descending')
+    expect(rowOrder()).toEqual(['Top Both', 'Mid Cache High Out', 'High Cache Low Out'])
+
+    await user.click(within(table).getByRole('columnheader', { name: 'Cache hit' }))
+    expect(within(table).getByRole('columnheader', { name: 'Cache hit' })).toHaveAttribute('aria-sort', 'descending')
+    expect(rowOrder()).toEqual(['Top Both', 'High Cache Low Out', 'Mid Cache High Out'])
+
+    await user.click(within(table).getByRole('columnheader', { name: 'Output' }))
+    expect(within(table).getByRole('columnheader', { name: 'Output' })).toHaveAttribute('aria-sort', 'descending')
+    expect(rowOrder()).toEqual(['Top Both', 'Mid Cache High Out', 'High Cache Low Out'])
+
+    await user.click(within(table).getByRole('columnheader', { name: 'Output' }))
+    expect(within(table).getByRole('columnheader', { name: 'Output' })).toHaveAttribute('aria-sort', 'ascending')
+    expect(rowOrder()).toEqual(['High Cache Low Out', 'Mid Cache High Out', 'Top Both'])
+  })
 })

@@ -2,7 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { UsageGroup, UsageSummary } from '../api/types'
-import { activityHeatmapCalendar, modelShareItems, usageMeterDifference, UsagePage } from './UsagePage'
+import { activityHeatmapCalendar, formatUsageModelName, modelShareItems, parseUsageModelKey, usageMeterDifference, UsagePage } from './UsagePage'
 
 const summary = {
   models: {
@@ -812,5 +812,129 @@ describe('UsagePage', () => {
     expect(within(table).getByText('8.0 min decode')).toBeInTheDocument()
     expect(within(table).queryByText('2.1 hr decode')).not.toBeInTheDocument()
     expect(within(table).getByText('1.0 min decode')).toBeInTheDocument()
+  })
+
+  it('parses Hugging Face snapshot paths and variant tags into clean display names', () => {
+    const rawSnapshot = '/home/hyudryu/.cache/huggingface/hub/models--nvidia--GLM-5.3-Flash-FP4-Local/snapshots/76348ddb2be2e35e39ecfc00e75dc07703f4f3d5 [modelopt_mixed+bfloat16]'
+    expect(parseUsageModelKey(rawSnapshot)).toEqual({
+      name: 'nvidia/GLM-5.3-Flash-FP4-Local',
+      variant: 'modelopt_mixed+bfloat16',
+      revision: '76348ddb2be2e35e39ecfc00e75dc07703f4f3d5',
+    })
+    expect(formatUsageModelName(rawSnapshot)).toBe('nvidia/GLM-5.3-Flash-FP4-Local')
+    expect(formatUsageModelName('C:\\Users\\mark\\.cache\\huggingface\\hub\\models--nvidia--GLM-5.3-Flash-FP4-Local\\snapshots\\76348ddb [fp8]')).toBe('nvidia/GLM-5.3-Flash-FP4-Local')
+    expect(formatUsageModelName('models--org--model/snapshots/deadbeef/model.gguf')).toBe('org/model')
+    expect(formatUsageModelName('org/model [awq]')).toBe('org/model')
+    expect(formatUsageModelName('/data/models/local-weights [fp8]')).toBe('/data/models/local-weights')
+  })
+
+  it('displays HF snapshot usage keys cleanly across charts, table, routing, and meter while keeping raw keys for API actions', async () => {
+    const rawKey = '/home/hyudryu/.cache/huggingface/hub/models--nvidia--GLM-5.3-Flash-FP4-Local/snapshots/76348ddb2be2e35e39ecfc00e75dc07703f4f3d5 [modelopt_mixed+bfloat16]'
+    const recent = new Date()
+    recent.setUTCDate(recent.getUTCDate() - 1)
+    const recentDate = recent.toISOString().slice(0, 10)
+    const snapshotSummary = {
+      models: { [rawKey]: { input: 2000, cached: 400, output: 800, requests: 10, gen_time_s: 20 } },
+      total: { input: 2000, cached: 400, output: 800, requests: 10 },
+      groups: [{
+        key: `model:${rawKey}`,
+        label: 'nvidia/GLM-5.3-Flash-FP4-Local',
+        merge_group: null,
+        route_target: rawKey,
+        models: [rawKey],
+        members: [{ model: rawKey, alias: null, merge_group: null, routed_to: null }],
+        stats: {
+          input: 2000, input_miss: 1600, cached: 400, measured_cached: 400,
+          estimated_cached: 0, output: 800, requests: 10, gen_tokens: 800, gen_time_s: 20,
+        },
+        speed: { tokens: 800, active_time_s: 20, tok_s: 40, legacy: false },
+        total_cost: 0,
+        cost_estimated: false,
+      }],
+    }
+    const afterMeterSummary = {
+      ...snapshotSummary,
+      models: { [rawKey]: { input: 2300, cached: 500, output: 950, requests: 12 } },
+      total: { input: 2300, cached: 500, output: 950, requests: 12 },
+    }
+    let syncCalls = 0
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (input, init) => {
+      const path = String(input)
+      if (path === '/api/token-stats/sync') {
+        syncCalls += 1
+        return json(syncCalls === 1 ? snapshotSummary : afterMeterSummary)
+      }
+      if (init?.method) return json({ ok: true })
+      if (path.includes('/api/token-stats/hourly')) return json([])
+      if (path.includes('/api/token-stats/daily')) return json([
+        { date: recentDate, input: 2000, cached: 400, output: 800, requests: 10, models: { [rawKey]: { input: 2000, cached: 400, output: 800, requests: 10 } } },
+      ])
+      return json(snapshotSummary)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    render(<UsagePage />)
+
+    const table = await screen.findByRole('table', { name: 'Lifetime model usage' })
+    expect(within(table).getByText('nvidia/GLM-5.3-Flash-FP4-Local')).toBeInTheDocument()
+    expect(within(table).getByText('modelopt_mixed+bfloat16')).toBeInTheDocument()
+    expect(within(table).queryByText(/\/home\/hyudryu/)).not.toBeInTheDocument()
+
+    const trend = screen.getByRole('img', { name: 'Daily model token trend for the last 30 days' })
+    expect(trend).toHaveTextContent('nvidia/GLM-5.3-Flash-FP4-Local')
+    expect(trend).not.toHaveTextContent('/home/hyudryu')
+
+    const sourceSelect = screen.getByRole('combobox', { name: 'Source model' })
+    const sourceOption = within(sourceSelect).getByRole('option', { name: 'nvidia/GLM-5.3-Flash-FP4-Local' }) as HTMLOptionElement
+    expect(sourceOption.value).toBe(rawKey)
+
+    const meter = screen.getByLabelText('Token usage meter')
+    await user.click(within(meter).getByRole('button', { name: 'Start' }))
+    await waitFor(() => expect(within(meter).getByRole('button', { name: 'Stop' })).toBeEnabled())
+    await user.click(within(meter).getByRole('button', { name: 'Stop' }))
+    await waitFor(() => expect(meter).toHaveTextContent('Measurement stopped'))
+    const meterTable = within(meter).getByRole('table', { name: 'Measured usage by model' })
+    expect(meterTable).toHaveTextContent('nvidia/GLM-5.3-Flash-FP4-Local')
+    expect(meterTable).not.toHaveTextContent('/home/hyudryu')
+
+    await user.click(screen.getByRole('button', { name: 'Show details for nvidia/GLM-5.3-Flash-FP4-Local' }))
+    const details = screen.getByLabelText('Models in nvidia/GLM-5.3-Flash-FP4-Local')
+    expect(within(details).getByText(rawKey)).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: `Edit usage display for ${rawKey}` }))
+    await user.type(screen.getByRole('textbox', { name: 'Display alias' }), 'GLM Local')
+    await user.click(screen.getByRole('button', { name: 'Save usage display' }))
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/api/token-stats/alias', expect.objectContaining({
+      method: 'PUT',
+      body: JSON.stringify({ model: rawKey, alias: 'GLM Local' }),
+    })))
+  })
+
+  it('disambiguates duplicate clean names by variant in model share', () => {
+    const base = '/home/hyudryu/.cache/huggingface/hub/models--nvidia--GLM-5.3-Flash-FP4-Local/snapshots/76348ddb'
+    const rows = [
+      {
+        ...summary.groups[0],
+        key: `model:${base} [modelopt_mixed+bfloat16]`,
+        label: 'nvidia/GLM-5.3-Flash-FP4-Local',
+        route_target: `${base} [modelopt_mixed+bfloat16]`,
+        models: [`${base} [modelopt_mixed+bfloat16]`],
+        members: [],
+        stats: { ...summary.groups[0].stats, input: 1000, input_miss: 1000, cached: 0, output: 500 },
+      },
+      {
+        ...summary.groups[0],
+        key: `model:${base} [fp8]`,
+        label: 'nvidia/GLM-5.3-Flash-FP4-Local',
+        route_target: `${base} [fp8]`,
+        models: [`${base} [fp8]`],
+        members: [],
+        stats: { ...summary.groups[0].stats, input: 500, input_miss: 500, cached: 0, output: 200 },
+      },
+    ] satisfies UsageGroup[]
+
+    expect(modelShareItems(rows)).toEqual([
+      { key: `model:${base} [modelopt_mixed+bfloat16]`, label: 'nvidia/GLM-5.3-Flash-FP4-Local (modelopt_mixed+bfloat16)', value: 1500 },
+      { key: `model:${base} [fp8]`, label: 'nvidia/GLM-5.3-Flash-FP4-Local (fp8)', value: 700 },
+    ])
   })
 })

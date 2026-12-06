@@ -14649,9 +14649,85 @@ class Manager:
             json.dumps(self.hourly_token_stats, indent=2)
         )
 
+    _USAGE_VARIANT_SUFFIX_RE = re.compile(
+        r"^(?P<base>.+?)\s+\[(?P<variant>[^\[\]]+)\]$"
+    )
+
     @staticmethod
     def _stats_key(model: str, variant: str = "") -> str:
         return f"{model} [{variant}]" if variant else model
+
+    @classmethod
+    def _split_usage_model_key(cls, model: Any) -> tuple[str, str]:
+        """Split a raw usage stats key into ``(base_model, variant)``."""
+        text = str(model or "").strip()
+        if not text:
+            return "", ""
+        match = cls._USAGE_VARIANT_SUFFIX_RE.match(text)
+        if not match:
+            return text, ""
+        base = match.group("base").strip()
+        variant = match.group("variant").strip()
+        if not base or not variant:
+            return text, ""
+        return base, variant
+
+    @staticmethod
+    def _hf_cache_model_id(path: str) -> str | None:
+        """Return ``owner/repo`` when *path* is an HF hub cache path.
+
+        Recognizes snapshot directories and files under
+        ``.../models--<owner>--<repo>/snapshots/<revision>`` as well as
+        ``.../hub/models--<owner>--<repo>`` repo roots (POSIX or Windows).
+        """
+        normalized = str(path or "").strip().replace("\\", "/").rstrip("/")
+        if not normalized:
+            return None
+        segments = [segment for segment in normalized.split("/") if segment]
+        for index in range(len(segments) - 1, -1, -1):
+            segment = segments[index]
+            if not segment.startswith("models--"):
+                continue
+            encoded = segment[len("models--"):]
+            if not encoded or encoded in {".", ".."}:
+                continue
+            if "--" in encoded:
+                owner, _, repo = encoded.partition("--")
+                if (
+                    not owner
+                    or not repo
+                    or owner in {".", ".."}
+                    or repo in {".", ".."}
+                ):
+                    continue
+                repo_id = f"{owner}/{repo}"
+            else:
+                repo_id = encoded
+            is_snapshot = (
+                index + 2 < len(segments)
+                and segments[index + 1] == "snapshots"
+                and segments[index + 2] not in {"", ".", ".."}
+            )
+            is_hub_repo = (
+                index == len(segments) - 1
+                and index > 0
+                and segments[index - 1] == "hub"
+            )
+            if is_snapshot or is_hub_repo:
+                return repo_id
+        return None
+
+    @classmethod
+    def _usage_display_name(cls, model: Any) -> str:
+        """Return a clean display name for a raw usage stats key.
+
+        Strips the trailing ``[variant]`` tag added by :meth:`_stats_key` and
+        collapses Hugging Face hub cache snapshot paths to ``owner/repo``.
+        """
+        base, _ = cls._split_usage_model_key(model)
+        if not base:
+            return str(model or "")
+        return cls._hf_cache_model_id(base) or base
 
     @staticmethod
     def _variant_from_cmd(cmd: list) -> str:
@@ -16273,7 +16349,11 @@ class Manager:
             )
             row = rows.setdefault(row_key, {
                 "key": row_key,
-                "label": merge_group or aliases.get(destination) or destination,
+                "label": (
+                    merge_group
+                    or aliases.get(destination)
+                    or self._usage_display_name(destination)
+                ),
                 "merge_group": merge_group or None,
                 "route_target": None if merge_group else destination,
                 "models": [],

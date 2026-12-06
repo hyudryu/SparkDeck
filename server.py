@@ -5448,10 +5448,74 @@ def _consume_shutdown_request(
     return matches
 
 
+DEFAULT_NOFILE_TARGET = 65536
+DEFAULT_UVICORN_MAX_CONCURRENCY = 2048
+MIN_UVICORN_MAX_CONCURRENCY = 64
+UVICORN_NOFILE_HEADROOM = 256
+
+
+def _raise_nofile_limit(target: int = DEFAULT_NOFILE_TARGET) -> int | None:
+    """Raise POSIX soft RLIMIT_NOFILE up to ``min(target, hard)`` on startup.
+
+    Systemd user services and manual shell launches default to 1024 open file
+    descriptors on Linux, which is far too small for a reverse proxy managing
+    streaming inference clients, upstream pools, and cluster node connections.
+    """
+    try:
+        import resource
+    except ImportError:
+        return None
+    if not hasattr(resource, "RLIMIT_NOFILE"):
+        return None
+    try:
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    except (OSError, ValueError):
+        return None
+    desired = target if hard == resource.RLIM_INFINITY else min(target, hard)
+    if desired > soft:
+        try:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (desired, hard))
+            soft = desired
+        except (OSError, ValueError) as exc:
+            logging.getLogger(__name__).warning(
+                "Could not raise RLIMIT_NOFILE from %s to %s (hard=%s): %s",
+                soft,
+                desired,
+                hard,
+                exc,
+            )
+    return int(soft)
+
+
+def _resolve_uvicorn_concurrency_limit(nofile_soft: int | None) -> int:
+    """Pick a safe Uvicorn concurrency cap so overload sheds with 503 before EMFILE."""
+    raw = os.environ.get("SPARKDECK_MAX_CONCURRENT_REQUESTS", "").strip()
+    if raw:
+        try:
+            override = int(raw)
+            if override > 0:
+                return override
+        except ValueError:
+            logging.getLogger(__name__).warning(
+                "Ignoring invalid SPARKDECK_MAX_CONCURRENT_REQUESTS=%r", raw,
+            )
+    if nofile_soft is None or nofile_soft <= 0:
+        return 512
+    # Reserve file descriptors for upstream pools, Docker sockets, SQLite,
+    # pipes, and telemetry subprocesses, assuming up to ~2 FDs per active request.
+    fd_budget = max(
+        MIN_UVICORN_MAX_CONCURRENCY,
+        (nofile_soft - UVICORN_NOFILE_HEADROOM) // 2,
+    )
+    return min(DEFAULT_UVICORN_MAX_CONCURRENCY, fd_budget)
+
+
 async def _serve_application() -> None:
     """Serve one application instance and honor the Windows launcher stop file."""
     import uvicorn
 
+    nofile_soft = _raise_nofile_limit()
+    limit_concurrency = _resolve_uvicorn_concurrency_limit(nofile_soft)
     shutdown_file = ROOT / "data" / "run" / "shutdown.request"
     # A prior launcher/machine interruption can leave this persistent marker
     # behind. Clear it before serving; any subsequent request must name this
@@ -5466,6 +5530,7 @@ async def _serve_application() -> None:
         port=7878,
         log_level="info",
         timeout_graceful_shutdown=10,
+        limit_concurrency=limit_concurrency,
         # uvicorn's default 64 KiB WebSocket frame limit is far below the
         # chat mux's largest start frame (base64 image attachments), so
         # oversized sessions would be refused instead of falling back.

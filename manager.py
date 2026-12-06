@@ -19,7 +19,7 @@ import time
 import unicodedata
 import uuid
 from collections import deque
-from contextlib import asynccontextmanager
+from contextlib import suppress, asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from time import monotonic as _monotonic
@@ -340,7 +340,7 @@ class _RetryingDockerClient:
             self._connecting = True
         try:
             try:
-                client = docker.from_env()
+                client = docker.from_env(max_pool_size=DOCKER_MAX_POOL_SIZE)
             except docker.errors.DockerException as exc:
                 with self._condition:
                     self._last_error = str(exc)
@@ -668,6 +668,17 @@ GPU_VRAM_BUFFER_GB = 10.0
 # Maximum time an inference request may wait in the controller admission
 # queue before it is rejected instead of lingering as a stale entry.
 INFERENCE_QUEUE_WAIT_TIMEOUT_SECONDS = 120.0
+INFERENCE_HTTP_LIMITS = httpx.Limits(
+    max_connections=512,
+    max_keepalive_connections=64,
+    keepalive_expiry=30.0,
+)
+CONTROL_HTTP_LIMITS = httpx.Limits(
+    max_connections=128,
+    max_keepalive_connections=32,
+    keepalive_expiry=30.0,
+)
+DOCKER_MAX_POOL_SIZE = 64
 
 # A model transfer reports its live rate from two consecutive cluster
 # inventory samples. The inventory is cached for ten seconds and every node
@@ -1059,13 +1070,20 @@ class Manager:
         self._capacity_redeploying_models: set[str] = set()
         # Agent traffic is cancelled routinely (client disconnects, probes
         # racing a cancel event); these clients must not strand pool slots.
-        self.http = cancellation_safe_client(timeout=600)
-        self.fabric_http = cancellation_safe_client(timeout=600, trust_env=False)
+        self.http = cancellation_safe_client(timeout=600, limits=INFERENCE_HTTP_LIMITS)
+        self._default_http = self.http
+        self.control_http = cancellation_safe_client(
+            timeout=30, limits=CONTROL_HTTP_LIMITS,
+        )
+        self.fabric_http = cancellation_safe_client(
+            timeout=600, trust_env=False, limits=INFERENCE_HTTP_LIMITS,
+        )
         self.agent_credentials = AgentCredentials(self.data_dir)
         self.node_registry = NodeRegistry(
             self.data_dir, self.http, self.agent_credentials.node_id,
             connection_resolver=resolve_agent_connection,
             fabric_http=self.fabric_http,
+            control_http=self.control_http,
         )
         self.routeros = RouterOSService(self.data_dir)
         self.virtual_nas = VirtualNAS(
@@ -1357,10 +1375,23 @@ class Manager:
         self._active_temperature_run_id = None
         self.temperature_recording_task = None
         self._stop_mem_bw_monitor()
+        control_http = getattr(self, "control_http", None)
+        if control_http is not None and control_http is not self.http:
+            await control_http.aclose()
         fabric_http = getattr(self, "fabric_http", None)
         if fabric_http is not None:
             await fabric_http.aclose()
         await self.http.aclose()
+
+    def _control_http(self) -> httpx.AsyncClient:
+        """Return the dedicated control-plane HTTP client for probes/metrics.
+
+        Falls back to ``self.http`` when tests replace ``manager.http`` or
+        bypass ``__init__`` via ``Manager.__new__``.
+        """
+        if self.http is not getattr(self, "_default_http", None):
+            return self.http
+        return getattr(self, "control_http", None) or self.http
 
     # ---------- cluster agent / node discovery ----------
     @staticmethod
@@ -8818,7 +8849,10 @@ class Manager:
             )
 
         try:
-            return await gates.run(key, dispatch, cancel=cancel)
+            return await gates.run(
+                key, dispatch, cancel=cancel,
+                timeout=INFERENCE_QUEUE_WAIT_TIMEOUT_SECONDS,
+            )
         finally:
             pending.pop(ticket, None)
             if waiting:
@@ -8880,7 +8914,11 @@ class Manager:
                 finally:
                     if not probe_task.done():
                         probe_task.cancel()
+                        with suppress(BaseException):
+                            await probe_task
                     cancel_task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await cancel_task
                 if cancel.is_set():
                     raise ClientAbort(
                         "client disconnected while the deployment was unavailable"
@@ -15864,6 +15902,8 @@ class Manager:
         finally:
             if cancel_waiter is not None:
                 cancel_waiter.cancel()
+                with suppress(asyncio.CancelledError):
+                    await cancel_waiter
 
     def _release_inference_slot(self, target: str | None) -> None:
         if target is None:
@@ -18918,28 +18958,46 @@ class Manager:
         image_labels = image_config.get("Labels") or {}
         return str(image_labels.get(key) or "").strip() != value
 
-    async def list_containers(self, *, with_phase: bool = True) -> list[dict]:
-        def _run():
-            def inventory():
-                out = []
-                for c in self.client.containers.list(all=True):
-                    summary = self._container_summary(c)
-                    if summary:
-                        out.append(summary)
-                out.sort(key=lambda x: (x["status"] != "running", x["name"]))
-                return out
+    async def _list_containers_bare(self) -> list[dict]:
+        """Coalesce concurrent Docker inventory calls into a single thread-pool scan."""
+        inflight = getattr(self, "_containers_bare_inflight", None)
+        if inflight is None or inflight.done():
+            def _run():
+                def inventory():
+                    out = []
+                    for c in self.client.containers.list(all=True):
+                        summary = self._container_summary(c)
+                        if summary:
+                            out.append(summary)
+                    out.sort(key=lambda x: (x["status"] != "running", x["name"]))
+                    return out
 
-            ledger = getattr(self, "managed_workload_ledger", None)
-            if ledger is None:
-                return inventory()
-            with ledger.locked():
-                out = inventory()
-                ledger.reconcile({
-                    container["name"]: container.get("deployment_id")
-                    for container in out if container.get("managed")
-                })
-                return out
-        containers = await asyncio.to_thread(_run)
+                ledger = getattr(self, "managed_workload_ledger", None)
+                if ledger is None:
+                    return inventory()
+                with ledger.locked():
+                    out = inventory()
+                    ledger.reconcile({
+                        container["name"]: container.get("deployment_id")
+                        for container in out if container.get("managed")
+                    })
+                    return out
+
+            inflight = asyncio.get_running_loop().create_task(asyncio.to_thread(_run))
+            self._containers_bare_inflight = inflight
+
+            def _clear(done_task: asyncio.Future) -> None:
+                if getattr(self, "_containers_bare_inflight", None) is done_task:
+                    self._containers_bare_inflight = None
+                if not done_task.cancelled():
+                    done_task.exception()
+
+            inflight.add_done_callback(_clear)
+        containers = await asyncio.shield(inflight)
+        return [dict(item) for item in containers]
+
+    async def list_containers(self, *, with_phase: bool = True) -> list[dict]:
+        containers = await self._list_containers_bare()
         if not with_phase:
             # An exact-target probe only needs status and port; the full
             # setup-phase pass health-checks and tails logs for every
@@ -23675,7 +23733,7 @@ class Manager:
                     if proc.returncode is not None:
                         break
                     try:
-                        r = await self.http.get(f"http://{host}:{port}/health", timeout=5)
+                        r = await self._control_http().get(f"http://{host}:{port}/health", timeout=5)
                         if r.status_code == 200:
                             ready = True
                             break
@@ -24136,7 +24194,7 @@ class Manager:
                 # Default recipe port is 8000; inspect the recipe command to find it.
                 port = 8000
                 try:
-                    r = await self.http.get(
+                    r = await self._control_http().get(
                         f"http://localhost:{port}/v1/models", timeout=2
                     )
                     if r.status_code != 200:
@@ -25281,7 +25339,7 @@ class Manager:
                 identity = self._runtime_prompt_endpoint(container)
                 if identity is None:
                     raise ValueError("runtime counter unavailable")
-                response = await self.http.get(f"http://localhost:{identity[2]}/metrics", timeout=1)
+                response = await self._control_http().get(f"http://localhost:{identity[2]}/metrics", timeout=1)
                 response.raise_for_status()
                 counters = self._runtime_prompt_observations(response.text)
                 if not counters:
@@ -25932,7 +25990,7 @@ class Manager:
     async def _read_activity_counter(self, port: int) -> int | None:
         """Sum of vLLM request-counter metrics; None if /metrics is unavailable."""
         try:
-            r = await self.http.get(f"http://localhost:{port}/metrics", timeout=2)
+            r = await self._control_http().get(f"http://localhost:{port}/metrics", timeout=2)
             if r.status_code != 200:
                 return None
             total = 0
@@ -26091,7 +26149,7 @@ class Manager:
         if not port:
             return False
         try:
-            r = await self.http.get(f"http://localhost:{port}/health", timeout=2)
+            r = await self._control_http().get(f"http://localhost:{port}/health", timeout=2)
             if r.status_code == 200:
                 return True
         except Exception:
@@ -26100,7 +26158,7 @@ class Manager:
             return False
         # Fall back to /v1/models
         try:
-            r = await self.http.get(f"http://localhost:{port}/v1/models", timeout=2)
+            r = await self._control_http().get(f"http://localhost:{port}/v1/models", timeout=2)
             return r.status_code == 200
         except Exception:
             return False

@@ -1820,6 +1820,89 @@ class DistributedLaunchTests(unittest.IsolatedAsyncioTestCase):
             ["xxx/1234567", "xxx/abcdefg"],
         )
 
+    def test_usage_display_name_cleans_hf_cache_paths_and_variants(self) -> None:
+        raw_snapshot = (
+            "/home/hyudryu/.cache/huggingface/hub/"
+            "models--nvidia--GLM-5.3-Flash-FP4-Local/snapshots/"
+            "76348ddb2be2e35e39ecfc00e75dc07703f4f3d5"
+        )
+        cases = [
+            (
+                f"{raw_snapshot} [modelopt_mixed+bfloat16]",
+                "nvidia/GLM-5.3-Flash-FP4-Local",
+            ),
+            (raw_snapshot, "nvidia/GLM-5.3-Flash-FP4-Local"),
+            (
+                f"{raw_snapshot}/model-Q4_K_M.gguf [Q4_K_M]",
+                "nvidia/GLM-5.3-Flash-FP4-Local",
+            ),
+            (
+                "models--org--model/snapshots/deadbeef/model.gguf",
+                "org/model",
+            ),
+            (
+                "/home/hyudryu/.cache/huggingface/hub/"
+                "models--nvidia--GLM-5.3-Flash-FP4-Local",
+                "nvidia/GLM-5.3-Flash-FP4-Local",
+            ),
+            (
+                r"C:\Users\mark\.cache\huggingface\hub\models--nvidia--GLM-5.3-Flash-FP4-Local\snapshots\76348ddb [fp8]",
+                "nvidia/GLM-5.3-Flash-FP4-Local",
+            ),
+            (
+                "/cache/hub/models--nvidia--GLM--5.3/snapshots/abc123",
+                "nvidia/GLM--5.3",
+            ),
+            (
+                "/cache/hub/models--gpt2/snapshots/abc123 [bfloat16]",
+                "gpt2",
+            ),
+            ("org/model [awq]", "org/model"),
+            ("/data/models/local-weights [fp8]", "/data/models/local-weights"),
+            ("claude-opus-4", "claude-opus-4"),
+            ("[only-brackets]", "[only-brackets]"),
+            ("/cache/hub/models--org--/snapshots/abc123", "/cache/hub/models--org--/snapshots/abc123"),
+            ("/cache/hub/models--org--repo/snapshots/..", "/cache/hub/models--org--repo/snapshots/.."),
+        ]
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(Manager._usage_display_name(raw), expected)
+
+    def test_usage_rows_uses_clean_default_label_and_preserves_raw_identity(self) -> None:
+        raw_key = (
+            "/home/hyudryu/.cache/huggingface/hub/"
+            "models--nvidia--GLM-5.3-Flash-FP4-Local/snapshots/"
+            "76348ddb2be2e35e39ecfc00e75dc07703f4f3d5 [modelopt_mixed+bfloat16]"
+        )
+        aliased_key = (
+            "/home/hyudryu/.cache/huggingface/hub/"
+            "models--org--aliased/snapshots/abcdef01 [fp8]"
+        )
+        instance = Manager.__new__(Manager)
+        instance.token_stats = {
+            raw_key: {
+                "input": 1000, "cached": 200, "output": 400,
+                "requests": 4, "gen_tokens": 400, "gen_time_s": 8,
+            },
+            aliased_key: {
+                "input": 500, "cached": 0, "output": 100,
+                "requests": 1, "gen_tokens": 100, "gen_time_s": 2,
+            },
+        }
+        instance.usage_aliases = {aliased_key: "Custom [Prod]"}
+        instance.usage_merge_groups = {}
+        instance.usage_routing_rules = {}
+        instance.speed_samples = {}
+        instance.deployments = []
+        instance.unsloth_settings = {}
+
+        rows = {row["route_target"]: row for row in instance.usage_rows()}
+
+        self.assertEqual(rows[raw_key]["label"], "nvidia/GLM-5.3-Flash-FP4-Local")
+        self.assertEqual(rows[raw_key]["key"], f"model:{raw_key}")
+        self.assertEqual(rows[raw_key]["members"][0]["model"], raw_key)
+        self.assertEqual(rows[aliased_key]["label"], "Custom [Prod]")
+
     def test_usage_routing_rule_prices_source_at_final_master_rates(self) -> None:
         instance = Manager.__new__(Manager)
         instance.token_stats = {

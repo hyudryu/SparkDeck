@@ -11,6 +11,149 @@ type RangeDays = 7 | 30
 
 const chartColors = ['#4a9eff', '#48c774', '#8c6bff', '#ff626a', '#ff9238', '#4cc9c0', '#d66efd', '#e4c34e']
 const modelShareLimit = 7
+const usageVariantSuffixPattern = /^(.*?)\s+\[([^[\]]+)\]$/
+
+export function parseUsageModelKey(raw: string): { name: string; variant: string; revision: string } {
+  const trimmed = raw.trim()
+  if (!trimmed) return { name: '', variant: '', revision: '' }
+  let base = trimmed
+  let variant = ''
+  const match = usageVariantSuffixPattern.exec(trimmed)
+  if (match) {
+    const candidateBase = match[1].trim()
+    const candidateVariant = match[2].trim()
+    if (candidateBase && candidateVariant) {
+      base = candidateBase
+      variant = candidateVariant
+    }
+  }
+  const normalized = base.replace(/\\/g, '/').replace(/\/+$/, '')
+  const segments = normalized.split('/').filter(Boolean)
+  for (let index = segments.length - 1; index >= 0; index -= 1) {
+    const segment = segments[index]
+    if (!segment.startsWith('models--')) continue
+    const encoded = segment.slice('models--'.length)
+    if (!encoded || encoded === '.' || encoded === '..') continue
+    const sepIndex = encoded.indexOf('--')
+    let repoId: string
+    if (sepIndex >= 0) {
+      const owner = encoded.slice(0, sepIndex)
+      const repo = encoded.slice(sepIndex + 2)
+      if (!owner || !repo || owner === '.' || owner === '..' || repo === '.' || repo === '..') continue
+      repoId = `${owner}/${repo}`
+    } else {
+      repoId = encoded
+    }
+    const isSnapshot = index + 2 < segments.length
+      && segments[index + 1] === 'snapshots'
+      && Boolean(segments[index + 2])
+      && segments[index + 2] !== '.'
+      && segments[index + 2] !== '..'
+    const isHubRepo = index === segments.length - 1
+      && index > 0
+      && segments[index - 1] === 'hub'
+    if (isSnapshot || isHubRepo) {
+      return {
+        name: repoId,
+        variant,
+        revision: isSnapshot ? segments[index + 2] : '',
+      }
+    }
+  }
+  return { name: base, variant, revision: '' }
+}
+
+export function formatUsageModelName(raw: string): string {
+  return parseUsageModelKey(raw).name || raw
+}
+
+function usageRowDisplayLabel(row: UsageGroup): string {
+  if (row.merge_group) return row.label
+  const raw = row.route_target ?? row.models[0] ?? ''
+  if (raw && row.label === raw) return formatUsageModelName(raw)
+  return row.label
+}
+
+function usageRowSubtitle(row: UsageGroup, displayLabel: string): string | null {
+  if (row.merge_group) return `${row.models.length} merged models`
+  const raw = row.route_target ?? row.models[0] ?? ''
+  if (!raw) return null
+  const { name, variant } = parseUsageModelKey(raw)
+  if (displayLabel !== name) return variant ? `${name} · ${variant}` : name
+  return variant || null
+}
+
+function usageRowSubtitleMap(rows: UsageGroup[]): Map<string, string | null> {
+  const entries = rows.map((row) => {
+    const displayLabel = usageRowDisplayLabel(row)
+    const baseSubtitle = usageRowSubtitle(row, displayLabel)
+    const raw = row.merge_group ? '' : (row.route_target ?? row.models[0] ?? '')
+    const revision = raw ? parseUsageModelKey(raw).revision : ''
+    return { key: row.key, displayLabel, baseSubtitle, raw, revision, mergeGroup: Boolean(row.merge_group) }
+  })
+
+  const pairKey = (label: string, subtitle: string | null) => `${label}\0${subtitle ?? ''}`
+  const baseCounts = new Map<string, number>()
+  entries.forEach((entry) => {
+    const key = pairKey(entry.displayLabel, entry.baseSubtitle)
+    baseCounts.set(key, (baseCounts.get(key) ?? 0) + 1)
+  })
+
+  const withRevision = entries.map((entry) => {
+    if (entry.mergeGroup || (baseCounts.get(pairKey(entry.displayLabel, entry.baseSubtitle)) ?? 0) <= 1) {
+      return { ...entry, subtitle: entry.baseSubtitle }
+    }
+    const shortRev = entry.revision ? entry.revision.slice(0, 8) : ''
+    if (!shortRev) return { ...entry, subtitle: entry.baseSubtitle }
+    return {
+      ...entry,
+      subtitle: entry.baseSubtitle ? `${entry.baseSubtitle} · ${shortRev}` : shortRev,
+    }
+  })
+
+  const revCounts = new Map<string, number>()
+  withRevision.forEach((entry) => {
+    const key = pairKey(entry.displayLabel, entry.subtitle)
+    revCounts.set(key, (revCounts.get(key) ?? 0) + 1)
+  })
+
+  return new Map(withRevision.map((entry) => {
+    const collides = !entry.mergeGroup
+      && Boolean(entry.raw)
+      && (revCounts.get(pairKey(entry.displayLabel, entry.subtitle)) ?? 0) > 1
+    return [entry.key, collides ? entry.raw : entry.subtitle]
+  }))
+}
+function usageModelLabelMap(models: string[], customLabels?: Map<string, string>): Map<string, string> {
+  const uniqueModels = [...new Set(models)]
+  const entries = uniqueModels.map((model) => {
+    const parsed = parseUsageModelKey(model)
+    const base = customLabels?.get(model) || parsed.name || model
+    return { model, base, variant: parsed.variant, revision: parsed.revision }
+  })
+  const baseCounts = new Map<string, number>()
+  entries.forEach(({ base }) => baseCounts.set(base, (baseCounts.get(base) ?? 0) + 1))
+
+  const withVariant = entries.map((entry) => {
+    if ((baseCounts.get(entry.base) ?? 0) <= 1) return { ...entry, label: entry.base }
+    return { ...entry, label: entry.variant ? `${entry.base} (${entry.variant})` : entry.base }
+  })
+  const variantCounts = new Map<string, number>()
+  withVariant.forEach(({ label }) => variantCounts.set(label, (variantCounts.get(label) ?? 0) + 1))
+
+  const withRevision = withVariant.map((entry) => {
+    if ((variantCounts.get(entry.label) ?? 0) <= 1) return entry
+    const shortRev = entry.revision ? entry.revision.slice(0, 8) : ''
+    return { ...entry, label: shortRev ? `${entry.label} · ${shortRev}` : entry.model }
+  })
+  const finalCounts = new Map<string, number>()
+  withRevision.forEach(({ label }) => finalCounts.set(label, (finalCounts.get(label) ?? 0) + 1))
+
+  return new Map(withRevision.map((entry) => [
+    entry.model,
+    (finalCounts.get(entry.label) ?? 0) > 1 ? entry.model : entry.label,
+  ]))
+}
 
 function isoDate(value: Date) { return value.toISOString().slice(0, 10) }
 function daysAgo(days: number) {
@@ -51,7 +194,7 @@ export function usageMeterDifference(current?: UsageSummary, baseline?: UsageSum
   }
 }
 function sortValue(row: UsageGroup, key: SortKey): string | number {
-  if (key === 'model') return row.label.toLocaleLowerCase()
+  if (key === 'model') return usageRowDisplayLabel(row).toLocaleLowerCase()
   if (key === 'input') return inputMisses(row)
   if (key === 'speed') return row.speed?.tok_s ?? -1
   if (key === 'cost') return row.total_cost
@@ -85,15 +228,33 @@ export function filterUsageRows(rows: UsageGroup[], query: string) {
   const terms = query.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean)
   if (!terms.length) return rows
   return rows.filter((row) => {
-    const haystack = [row.label, row.merge_group, row.route_target, ...row.models, ...row.members.flatMap((member) => [member.model, member.alias, member.routed_to])]
-      .filter(Boolean).join('\n').toLocaleLowerCase()
+    const haystack = [
+      usageRowDisplayLabel(row),
+      row.label,
+      row.merge_group,
+      row.route_target,
+      row.route_target ? formatUsageModelName(row.route_target) : null,
+      ...row.models,
+      ...row.models.map((model) => formatUsageModelName(model)),
+      ...row.members.flatMap((member) => [
+        member.model,
+        formatUsageModelName(member.model),
+        member.alias,
+        member.routed_to,
+        member.routed_to ? formatUsageModelName(member.routed_to) : null,
+      ]),
+    ].filter(Boolean).join('\n').toLocaleLowerCase()
     return terms.every((term) => haystack.includes(term))
   })
 }
 
-function usageCell(row: UsageGroup, key: SortKey): ReactNode {
+function usageCell(row: UsageGroup, key: SortKey, subtitleOverride?: string | null): ReactNode {
   const estimated = row.stats.estimated_cached ? '~' : ''
-  if (key === 'model') return <div role="cell" data-label="Model / alias" key={key}><strong>{row.label}</strong><small>{row.merge_group ? `${row.models.length} merged models` : row.route_target ?? row.models[0]}</small></div>
+  if (key === 'model') {
+    const label = usageRowDisplayLabel(row)
+    const subtitle = subtitleOverride === undefined ? usageRowSubtitle(row, label) : subtitleOverride
+    return <div role="cell" data-label="Model / alias" key={key}><strong>{label}</strong>{subtitle && <small>{subtitle}</small>}</div>
+  }
   if (key === 'input') return <div role="cell" data-label="Input miss" key={key}><strong>{estimated}{formatTokens(inputMisses(row))}</strong></div>
   if (key === 'cached') return <div role="cell" data-label="Cache hit" key={key}><strong>{estimated}{formatTokens(row.stats.cached)}</strong><small>{row.stats.estimated_cached ? `${formatTokens(row.stats.measured_cached)} measured` : 'Measured reuse'}</small></div>
   if (key === 'output') return <div role="cell" data-label="Output" key={key} title={decodeTimeDescription}><strong>{formatTokens(row.stats.output)}</strong><small>{formatDuration(row.stats.decode_time_s ?? row.stats.gen_time_s)} decode</small></div>
@@ -159,26 +320,57 @@ function ActivityHeatmap({ points }: { points: DailyUsagePoint[] }) {
   </div>
 }
 
-function TrendChart({ points, range }: { points: DailyUsagePoint[]; range: RangeDays }) {
+function TrendChart({ points, range, aliases }: { points: DailyUsagePoint[]; range: RangeDays; aliases?: Map<string, string> }) {
   const dates = Array.from({ length: range }, (_, index) => daysAgo(range - index - 1))
   const byDate = new Map(points.map((point) => [point.date, point]))
   const modelNames = [...new Set(points.flatMap((point) => Object.keys(point.models ?? {})))]
   const names = modelNames.length ? modelNames : ['All models']
-  const series = names.map((name) => ({ name, values: dates.map((date) => name === 'All models' ? totalTokens(byDate.get(date)) : totalTokens(byDate.get(date)?.models?.[name])) })).filter((item) => item.values.some(Boolean))
+  const activeSeries = names.map((name) => ({ key: name, values: dates.map((date) => name === 'All models' ? totalTokens(byDate.get(date)) : totalTokens(byDate.get(date)?.models?.[name])) })).filter((item) => item.values.some(Boolean))
+  const labels = usageModelLabelMap(activeSeries.map((item) => item.key), aliases)
+  const series = activeSeries.map((item) => ({ ...item, label: item.key === 'All models' ? 'All models' : (labels.get(item.key) ?? item.key) }))
   const maximum = Math.max(1, ...series.flatMap((item) => item.values)); const width = 720; const height = 220
   const x = (index: number) => 16 + index / Math.max(1, dates.length - 1) * (width - 32)
   const y = (value: number) => height - 20 - value / maximum * (height - 42)
   if (!series.length) return <EmptyState title="No activity in this range" description="Daily model trends appear after SparkDeck serves requests." />
-  return <div className="usage-trend" role="img" aria-label={`Daily model token trend for the last ${range} days`}><div className="usage-chart-legend">{series.map((item, index) => <span key={item.name}><i style={{ background: chartColors[index % chartColors.length] }} />{item.name}</span>)}</div><svg viewBox={`0 0 ${width} ${height}`} preserveAspectRatio="none" aria-hidden="true">
+  return <div className="usage-trend" role="img" aria-label={`Daily model token trend for the last ${range} days`}><div className="usage-chart-legend">{series.map((item, index) => <span key={item.key} title={item.key !== 'All models' && item.label !== item.key ? item.key : undefined}><i style={{ background: chartColors[index % chartColors.length] }} />{item.label}</span>)}</div><svg viewBox={`0 0 ${width} ${height}`} preserveAspectRatio="none" aria-hidden="true">
     {[.25, .5, .75].map((ratio) => <line key={ratio} x1="0" x2={width} y1={height * ratio} y2={height * ratio} className="usage-grid-line" />)}
-    {series.map((item, index) => <polyline key={item.name} points={item.values.map((value, pointIndex) => `${x(pointIndex)},${y(value)}`).join(' ')} style={{ stroke: chartColors[index % chartColors.length] }} />)}
+    {series.map((item, index) => <polyline key={item.key} points={item.values.map((value, pointIndex) => `${x(pointIndex)},${y(value)}`).join(' ')} style={{ stroke: chartColors[index % chartColors.length] }} />)}
   </svg><div className="usage-chart-axis"><span>{new Date(`${dates[0]}T00:00:00`).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}</span><span>{new Date(`${dates.at(-1)}T00:00:00`).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}</span></div></div>
 }
 
 export function modelShareItems(rows: UsageGroup[]) {
-  const ranked = rows
-    .map((row) => ({ key: row.key, label: row.label, value: inputMisses(row) + Number(row.stats.cached || 0) + Number(row.stats.output || 0) }))
+  const activeRows = rows
+    .map((row) => ({
+      row,
+      value: inputMisses(row) + Number(row.stats.cached || 0) + Number(row.stats.output || 0),
+      baseLabel: usageRowDisplayLabel(row),
+    }))
     .filter((item) => item.value > 0)
+  const baseCounts = new Map<string, number>()
+  activeRows.forEach(({ baseLabel }) => baseCounts.set(baseLabel, (baseCounts.get(baseLabel) ?? 0) + 1))
+
+  const withVariant = activeRows.map((item) => {
+    if (item.row.merge_group || (baseCounts.get(item.baseLabel) ?? 0) <= 1) return { ...item, label: item.baseLabel, revision: '' }
+    const parsed = parseUsageModelKey(item.row.route_target ?? item.row.models[0] ?? '')
+    return { ...item, label: parsed.variant ? `${item.baseLabel} (${parsed.variant})` : item.baseLabel, revision: parsed.revision }
+  })
+  const variantCounts = new Map<string, number>()
+  withVariant.forEach(({ label }) => variantCounts.set(label, (variantCounts.get(label) ?? 0) + 1))
+
+  const withRevision = withVariant.map((item) => {
+    if (item.row.merge_group || (variantCounts.get(item.label) ?? 0) <= 1) return item
+    const shortRev = item.revision ? item.revision.slice(0, 8) : ''
+    return { ...item, label: shortRev ? `${item.label} · ${shortRev}` : item.label }
+  })
+  const finalCounts = new Map<string, number>()
+  withRevision.forEach(({ label }) => finalCounts.set(label, (finalCounts.get(label) ?? 0) + 1))
+
+  const ranked = withRevision
+    .map((item) => {
+      const raw = item.row.merge_group ? '' : (item.row.route_target ?? item.row.models[0] ?? '')
+      const label = raw && (finalCounts.get(item.label) ?? 0) > 1 ? raw : item.label
+      return { key: item.row.key, label, value: item.value }
+    })
     .sort((left, right) => right.value - left.value || left.label.localeCompare(right.label, undefined, { numeric: true, sensitivity: 'base' }) || left.key.localeCompare(right.key))
   const values = ranked.slice(0, modelShareLimit)
   const others = ranked.slice(modelShareLimit).reduce((sum, item) => sum + item.value, 0)
@@ -266,7 +458,7 @@ function UsageMemberDetails({ member, busy, onEdit, onErase, onSavePricing }: {
       // The parent renders the request error and keeps this draft editable.
     }
   }
-  return <div className="usage-member"><div><strong>{member.alias || member.model}</strong><code>{member.model}</code>{member.routed_to && <small>Displayed under {member.routed_to}</small>}</div><div className="usage-member-controls"><form className="usage-pricing-form" aria-label={`Pricing for ${member.model}`} onSubmit={(event) => void savePricing(event)}><div className="usage-pricing-fields">{pricingFields.map(({ key, label }) => <label className="field" key={key}><span>{label}</span><input type="number" min="0" step="any" inputMode="decimal" value={draft[key]} disabled={!canEditPricing || pricingBusy} onChange={(event) => setDraft((current) => ({ ...current, [key]: event.target.value }))} aria-label={`${label} for ${member.model}`} placeholder="Not set" /></label>)}</div><div className="usage-pricing-actions"><small>{canEditPricing ? 'Recorded USD per 1M tokens. Blank uses the configured fallback.' : 'Pricing unavailable because no unique deployment is linked to this usage key.'}</small><Button type="submit" variant="primary" disabled={!canEditPricing || !parsed || !changed || pricingBusy}>{pricingBusy ? 'Saving…' : 'Save pricing'}</Button></div></form><div className="row-actions"><Button type="button" variant="tertiary" aria-label={`Edit usage display for ${member.model}`} onClick={onEdit}><Pencil size={14} /> Edit</Button><Button type="button" variant="danger" disabled={busy === `erase:${member.model}`} onClick={onErase}><Trash2 size={14} /> Erase</Button></div></div></div>
+  return <div className="usage-member"><div><strong>{member.alias || formatUsageModelName(member.model)}</strong><code>{member.model}</code>{member.routed_to && <small>Displayed under {formatUsageModelName(member.routed_to)}</small>}</div><div className="usage-member-controls"><form className="usage-pricing-form" aria-label={`Pricing for ${member.model}`} onSubmit={(event) => void savePricing(event)}><div className="usage-pricing-fields">{pricingFields.map(({ key, label }) => <label className="field" key={key}><span>{label}</span><input type="number" min="0" step="any" inputMode="decimal" value={draft[key]} disabled={!canEditPricing || pricingBusy} onChange={(event) => setDraft((current) => ({ ...current, [key]: event.target.value }))} aria-label={`${label} for ${member.model}`} placeholder="Not set" /></label>)}</div><div className="usage-pricing-actions"><small>{canEditPricing ? 'Recorded USD per 1M tokens. Blank uses the configured fallback.' : 'Pricing unavailable because no unique deployment is linked to this usage key.'}</small><Button type="submit" variant="primary" disabled={!canEditPricing || !parsed || !changed || pricingBusy}>{pricingBusy ? 'Saving…' : 'Save pricing'}</Button></div></form><div className="row-actions"><Button type="button" variant="tertiary" aria-label={`Edit usage display for ${member.model}`} onClick={onEdit}><Pencil size={14} /> Edit</Button><Button type="button" variant="danger" disabled={busy === `erase:${member.model}`} onClick={onErase}><Trash2 size={14} /> Erase</Button></div></div></div>
 }
 
 export function UsagePage() {
@@ -287,6 +479,7 @@ export function UsagePage() {
   const [routeSource, setRouteSource] = useState(''); const [routeDestination, setRouteDestination] = useState('')
   const [actionError, setActionError] = useState<string>(); const [routeError, setRouteError] = useState<string>(); const [notice, setNotice] = useState<string>()
   const rows = useMemo(() => [...(summary.data?.groups ?? [])].sort((left, right) => { const a = sortValue(left, sortKey); const b = sortValue(right, sortKey); const result = typeof a === 'string' ? a.localeCompare(String(b), undefined, { numeric: true, sensitivity: 'base' }) : Number(a) - Number(b); return (result || left.key.localeCompare(right.key)) * (sortAscending ? 1 : -1) }), [sortAscending, sortKey, summary.data?.groups])
+  const rowSubtitles = useMemo(() => usageRowSubtitleMap(rows), [rows])
   const filteredRows = useMemo(() => filterUsageRows(rows, search), [rows, search])
   const visibleColumns = usageColumns.filter((column) => !hiddenColumns.has(column.key))
   const columnTemplate = [...visibleColumns.map((column) => column.width), '50px'].join(' ')
@@ -307,6 +500,16 @@ export function UsagePage() {
   const daily = useMemo(() => analysis.data?.daily ?? [], [analysis.data?.daily]); const streaks = usageStreaks(daily); const peak = Math.max(0, ...daily.map((point) => totalTokens(point)))
   const meter = useMemo(() => usageMeterDifference(meterCurrent, meterBaseline), [meterBaseline, meterCurrent])
   const meterModels = useMemo(() => [...meter.models].sort((left, right) => totalTokens(right.counters) - totalTokens(left.counters) || left.model.localeCompare(right.model, undefined, { numeric: true, sensitivity: 'base' })), [meter.models])
+  const meterLabels = useMemo(() => usageModelLabelMap(meterModels.map(({ model }) => model)), [meterModels])
+  const memberAliases = useMemo(() => {
+    const map = new Map<string, string>()
+    summary.data?.groups.forEach((group) => {
+      group.members.forEach((member) => {
+        if (member.alias) map.set(member.model, member.alias)
+      })
+    })
+    return map
+  }, [summary.data?.groups])
   const setSort = (next: SortKey) => { if (next === sortKey) setSortAscending((value) => !value); else { setSortKey(next); setSortAscending(next === 'model') } }
   const reload = () => {
     summary.reload()
@@ -385,6 +588,7 @@ export function UsagePage() {
     } finally { setBusy(undefined) }
   }
   const routeModels = [...new Set([...Object.keys(summary.data?.models ?? {}), ...Object.keys(summary.data?.routing_rules ?? {}), ...Object.values(summary.data?.routing_rules ?? {}), ...(summary.data?.groups ?? []).map((group) => group.route_target).filter((target): target is string => Boolean(target))])].sort()
+  const routeLabels = usageModelLabelMap(routeModels)
   const routingRules = Object.entries(summary.data?.routing_rules ?? {}).sort(([left], [right]) => left.localeCompare(right, undefined, { numeric: true, sensitivity: 'base' }))
   const routeOptions = editing ? routeModels.filter((model) => model !== editing.model) : []
   const saveRoute = async (event: FormEvent) => {
@@ -413,24 +617,24 @@ export function UsagePage() {
     {summary.data && <><Panel className="usage-overview-metrics" aria-label="Usage overview"><div><strong>{formatTokens(totals.input + totals.cached + totals.output)}</strong><span>Total tokens</span></div><div><strong>{formatTokens(peak)}</strong><span>Peak day</span></div><div><strong>{streaks.activeDays}</strong><span>Active days</span></div><div><strong>{streaks.current} d</strong><span>Current streak</span></div><div><strong>{streaks.longest} d</strong><span>Longest streak</span></div></Panel>
       <Panel className="usage-activity-panel"><div className="usage-panel-heading"><div><h2>Token activity</h2><p>Daily usage over the last year</p></div></div><ActivityHeatmap points={daily} /></Panel>
       <div className="usage-time-heading"><h2>Time range</h2><div className="segmented-control" aria-label="Usage time range"><button aria-pressed={range === 7} onClick={() => setRange(7)}>Last 7 days</button><button aria-pressed={range === 30} onClick={() => setRange(30)}>Last 30 days</button></div></div>
-      <Panel className="usage-trend-panel"><div className="usage-panel-heading"><div><h2>Daily token trend</h2><p>Input and output tokens by model</p></div></div><TrendChart points={daily} range={range} /></Panel>
+      <Panel className="usage-trend-panel"><div className="usage-panel-heading"><div><h2>Daily token trend</h2><p>Input and output tokens by model</p></div></div><TrendChart points={daily} range={range} aliases={memberAliases} /></Panel>
       <Panel className="usage-share-panel"><div className="usage-panel-heading"><div><h2>Model usage</h2><p>Lifetime token share by model or alias</p></div></div><ModelShare rows={rows} /></Panel>
       <div className="section-heading usage-accounting-heading"><div><h2>Detailed accounting</h2><p>Aliases, merge groups, and routing rules affect display only; raw counters remain intact.</p></div><div className="usage-table-tools"><label className="usage-search"><Search size={14} aria-hidden="true" /><input type="search" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Filter models" aria-label="Search usage models" /></label><div className="usage-columns-menu" ref={columnsMenu}><Button type="button" aria-expanded={columnsOpen} aria-haspopup="true" onClick={() => setColumnsOpen((open) => !open)}><SlidersHorizontal size={14} aria-hidden="true" /> Columns</Button>{columnsOpen && <div className="usage-columns-popover" role="group" aria-label="Visible columns">{usageColumns.filter((column) => column.hideable).map((column) => <label key={column.key}><input type="checkbox" checked={!hiddenColumns.has(column.key)} onChange={() => toggleColumn(column.key)} />{column.label}</label>)}</div>}</div></div></div>
       {!rows.length ? <EmptyState title="No token usage recorded" description="Run a model through any paired SparkDeck node to begin collecting cluster lifetime counters." /> : !filteredRows.length ? <EmptyState title="No matching models" description="No usage rows match this search." /> : <Panel className="table-panel usage-table-panel"><div className="responsive-table usage-table" role="table" aria-label="Lifetime model usage" style={{ '--usage-columns': columnTemplate } as CSSProperties}><div className="table-row table-header" role="row">{visibleColumns.map(({ key, label }) => <button role="columnheader" key={key} title={key === 'speed' ? speedDescription : undefined} onClick={() => setSort(key)} aria-sort={sortKey === key ? (sortAscending ? 'ascending' : 'descending') : 'none'}>{label}<span aria-hidden="true">{sortKey === key ? (sortAscending ? <ArrowUp size={12} /> : <ArrowDown size={12} />) : <ArrowUpDown size={12} />}</span></button>)}<span role="columnheader">Details</span></div>
-        {filteredRows.map((row) => { const open = expanded.has(row.key); return <div className="usage-row-group" key={row.key}><div className="table-row" role="row">{visibleColumns.map((column) => usageCell(row, column.key))}<div role="cell" data-label="Details" className="row-actions"><Button variant="tertiary" aria-expanded={open} aria-label={`${open ? 'Hide' : 'Show'} details for ${row.label}`} onClick={() => setExpanded((current) => { const next = new Set(current); if (next.has(row.key)) next.delete(row.key); else next.add(row.key); return next })}>{open ? <ChevronDown size={15} /> : <ChevronRight size={15} />}</Button></div></div>
-          {open && <div className="usage-members" aria-label={`Models in ${row.label}`}>{row.members.map((member) => <UsageMemberDetails key={member.model} member={member} busy={busy} onEdit={() => beginEdit(member)} onErase={() => void erase(member.model)} onSavePricing={(pricing) => savePricing(member, pricing)} />)}</div>}</div> })}</div></Panel>}
+        {filteredRows.map((row) => { const open = expanded.has(row.key); const displayLabel = usageRowDisplayLabel(row); const subtitle = rowSubtitles.get(row.key) ?? null; return <div className="usage-row-group" key={row.key}><div className="table-row" role="row">{visibleColumns.map((column) => usageCell(row, column.key, subtitle))}<div role="cell" data-label="Details" className="row-actions"><Button variant="tertiary" aria-expanded={open} aria-label={`${open ? 'Hide' : 'Show'} details for ${displayLabel}`} onClick={() => setExpanded((current) => { const next = new Set(current); if (next.has(row.key)) next.delete(row.key); else next.add(row.key); return next })}>{open ? <ChevronDown size={15} /> : <ChevronRight size={15} />}</Button></div></div>
+          {open && <div className="usage-members" aria-label={`Models in ${displayLabel}`}>{row.members.map((member) => <UsageMemberDetails key={member.model} member={member} busy={busy} onEdit={() => beginEdit(member)} onErase={() => void erase(member.model)} onSavePricing={(pricing) => savePricing(member, pricing)} />)}</div>}</div> })}</div></Panel>}
       <Panel className="usage-routing-panel" aria-labelledby="usage-routing-title"><div className="usage-panel-heading"><div><h2 id="usage-routing-title">Model routing rules</h2><p>Combine one model's accounting into another without changing the underlying counters.</p></div></div>
-        <form className="usage-routing-form" aria-label="Add model routing rule" onSubmit={(event) => void saveRoute(event)}><label className="field"><span>Source model</span><select value={routeSource} disabled={busy?.startsWith('route:')} onChange={(event) => { const source = event.target.value; setRouteSource(source); setRouteDestination(summary.data?.routing_rules?.[source] ?? ''); setRouteError(undefined) }}><option value="">Select a model</option>{routeModels.map((model) => <option key={model} value={model}>{model}</option>)}</select></label><label className="field"><span>Destination model</span><select value={routeDestination} onChange={(event) => { setRouteDestination(event.target.value); setRouteError(undefined) }} disabled={!routeSource || busy?.startsWith('route:')}><option value="">Select a model</option>{routeModels.filter((model) => model !== routeSource).map((model) => <option key={model} value={model}>{model}</option>)}</select></label><Button type="submit" variant="primary" disabled={!routeSource || !routeDestination || routeSource === routeDestination || busy?.startsWith('route:')}>{summary.data?.routing_rules?.[routeSource] ? 'Update rule' : 'Add rule'}</Button></form>
+        <form className="usage-routing-form" aria-label="Add model routing rule" onSubmit={(event) => void saveRoute(event)}><label className="field"><span>Source model</span><select value={routeSource} disabled={busy?.startsWith('route:')} onChange={(event) => { const source = event.target.value; setRouteSource(source); setRouteDestination(summary.data?.routing_rules?.[source] ?? ''); setRouteError(undefined) }}><option value="">Select a model</option>{routeModels.map((model) => <option key={model} value={model}>{routeLabels.get(model) ?? model}</option>)}</select></label><label className="field"><span>Destination model</span><select value={routeDestination} onChange={(event) => { setRouteDestination(event.target.value); setRouteError(undefined) }} disabled={!routeSource || busy?.startsWith('route:')}><option value="">Select a model</option>{routeModels.filter((model) => model !== routeSource).map((model) => <option key={model} value={model}>{routeLabels.get(model) ?? model}</option>)}</select></label><Button type="submit" variant="primary" disabled={!routeSource || !routeDestination || routeSource === routeDestination || busy?.startsWith('route:')}>{summary.data?.routing_rules?.[routeSource] ? 'Update rule' : 'Add rule'}</Button></form>
         {routeError && <p className="inline-error usage-routing-error" role="alert">{routeError}</p>}
-        {routingRules.length ? <ul className="usage-routing-list" aria-label="Current model routing rules">{routingRules.map(([source, destination]) => <li key={source} aria-label={`${source} routes to ${destination}`}><code>{source}</code><ArrowRight size={14} aria-hidden="true" /><code>{destination}</code><Button type="button" variant="tertiary" aria-label={`Remove routing rule for ${source}`} disabled={busy?.startsWith('route:')} onClick={() => void removeRoute(source)}><Trash2 size={14} /> Remove</Button></li>)}</ul> : <p className="usage-routing-empty">No routing rules yet. Add one to combine a source model into a destination model.</p>}
+        {routingRules.length ? <ul className="usage-routing-list" aria-label="Current model routing rules">{routingRules.map(([source, destination]) => <li key={source} aria-label={`${source} routes to ${destination}`}><code title={source}>{routeLabels.get(source) ?? source}</code><ArrowRight size={14} aria-hidden="true" /><code title={destination}>{routeLabels.get(destination) ?? destination}</code><Button type="button" variant="tertiary" aria-label={`Remove routing rule for ${source}`} disabled={busy?.startsWith('route:')} onClick={() => void removeRoute(source)}><Trash2 size={14} /> Remove</Button></li>)}</ul> : <p className="usage-routing-empty">No routing rules yet. Add one to combine a source model into a destination model.</p>}
       </Panel>
       <Panel className="usage-meter-panel" aria-label="Token usage meter"><div className="usage-panel-heading usage-meter-heading"><div><h2>Token meter</h2><p>{meterRunning ? 'Measuring tokens used since you pressed Start' : meterBaseline ? 'Measurement stopped — press Start to begin a new interval' : 'Press Start to measure token use during a specific time period'}</p></div><div className="usage-meter-actions"><Button variant="primary" disabled={meterRunning || busy?.startsWith('meter:')} onClick={() => void startMeter()}><RefreshCw size={15} /> {busy === 'meter:start' ? 'Starting…' : 'Start'}</Button><Button variant="danger" disabled={!meterRunning || busy?.startsWith('meter:')} onClick={() => void stopMeter()}><Square size={14} /> {busy === 'meter:stop' ? 'Stopping…' : 'Stop'}</Button></div></div>
         {meterError && <p className="inline-error" role="alert">{meterError}</p>}
         <div className="usage-meter-totals"><div><strong>{formatTokens(totalTokens(meter.totals))}</strong><span>Total tokens</span></div><div><strong>{formatTokens(meter.totals.input)}</strong><span>Input tokens</span></div><div><strong>{formatTokens(meter.totals.cached)}</strong><span>Cached input</span></div><div><strong>{formatTokens(meter.totals.output)}</strong><span>Output tokens</span></div><div><strong>{formatTokens(meter.totals.requests)}</strong><span>Requests</span></div></div>
-        {!meterModels.length ? <EmptyState title={meterBaseline ? 'No tokens measured' : 'Meter not started'} description={meterBaseline ? 'Token totals will appear here when models are used during this measurement.' : 'Press Start, use your models, then press Stop to capture the interval.'} /> : <div className="usage-meter-models" role="table" aria-label="Measured usage by model"><div className="usage-meter-model usage-meter-model-header" role="row"><span role="columnheader">Model</span><span role="columnheader">Input</span><span role="columnheader">Output</span><span role="columnheader">Total</span><span role="columnheader">Requests</span></div>{meterModels.map(({ model, counters }) => <div className="usage-meter-model" role="row" key={model}><strong role="cell">{model}</strong><span role="cell" data-label="Input">{formatTokens(counters.input)}</span><span role="cell" data-label="Output">{formatTokens(counters.output)}</span><span role="cell" data-label="Total">{formatTokens(totalTokens(counters))}</span><span role="cell" data-label="Requests">{formatTokens(counters.requests)}</span></div>)}</div>}
+        {!meterModels.length ? <EmptyState title={meterBaseline ? 'No tokens measured' : 'Meter not started'} description={meterBaseline ? 'Token totals will appear here when models are used during this measurement.' : 'Press Start, use your models, then press Stop to capture the interval.'} /> : <div className="usage-meter-models" role="table" aria-label="Measured usage by model"><div className="usage-meter-model usage-meter-model-header" role="row"><span role="columnheader">Model</span><span role="columnheader">Input</span><span role="columnheader">Output</span><span role="columnheader">Total</span><span role="columnheader">Requests</span></div>{meterModels.map(({ model, counters }) => <div className="usage-meter-model" role="row" key={model}><strong role="cell" title={model}>{meterLabels.get(model) ?? model}</strong><span role="cell" data-label="Input">{formatTokens(counters.input)}</span><span role="cell" data-label="Output">{formatTokens(counters.output)}</span><span role="cell" data-label="Total">{formatTokens(totalTokens(counters))}</span><span role="cell" data-label="Requests">{formatTokens(counters.requests)}</span></div>)}</div>}
       </Panel>
     </>}
-    {editing && <div className="modal-backdrop" role="presentation" onMouseDown={(event) => event.target === event.currentTarget && setEditing(undefined)}><section className="modal usage-alias-modal" role="dialog" aria-modal="true" aria-labelledby="usage-alias-title"><div className="modal-heading"><div><p className="eyebrow">Display settings</p><h2 id="usage-alias-title">Edit usage model</h2></div><button className="icon-button" onClick={() => setEditing(undefined)} aria-label="Close dialog"><X size={17} /></button></div><code>{editing.model}</code><form onSubmit={(event) => void saveDisplay(event)}><label className="field"><span>Display alias</span><input maxLength={120} value={alias} onChange={(event) => setAlias(event.target.value)} placeholder="Optional friendly name" /></label><label className="field"><span>Merge group</span><input maxLength={120} value={mergeGroup} onChange={(event) => setMergeGroup(event.target.value)} placeholder="Optional group name" /></label><label className="field"><span>Route usage to</span><input maxLength={512} list="usage-route-destinations" value={routeTo} onChange={(event) => setRouteTo(event.target.value)} placeholder="Leave empty to keep this model's own row" /></label><datalist id="usage-route-destinations">{routeOptions.map((model) => <option key={model} value={model} />)}</datalist>{actionError && <p className="inline-error" role="alert">{actionError}</p>}<p>Routing forwards this model's usage totals to another model's row and merge groups combine rows; neither rewrites the underlying counters.</p><div className="modal-actions"><Button type="button" onClick={() => setEditing(undefined)}>Cancel</Button><Button type="submit" variant="primary" disabled={busy === `alias:${editing.model}`}>Save usage display</Button></div></form></section></div>}
+    {editing && <div className="modal-backdrop" role="presentation" onMouseDown={(event) => event.target === event.currentTarget && setEditing(undefined)}><section className="modal usage-alias-modal" role="dialog" aria-modal="true" aria-labelledby="usage-alias-title"><div className="modal-heading"><div><p className="eyebrow">Display settings</p><h2 id="usage-alias-title">Edit usage model</h2></div><button className="icon-button" onClick={() => setEditing(undefined)} aria-label="Close dialog"><X size={17} /></button></div><code>{editing.model}</code><form onSubmit={(event) => void saveDisplay(event)}><label className="field"><span>Display alias</span><input maxLength={120} value={alias} onChange={(event) => setAlias(event.target.value)} placeholder="Optional friendly name" /></label><label className="field"><span>Merge group</span><input maxLength={120} value={mergeGroup} onChange={(event) => setMergeGroup(event.target.value)} placeholder="Optional group name" /></label><label className="field"><span>Route usage to</span><input maxLength={512} list="usage-route-destinations" value={routeTo} onChange={(event) => setRouteTo(event.target.value)} placeholder="Leave empty to keep this model's own row" /></label><datalist id="usage-route-destinations">{routeOptions.map((model) => <option key={model} value={model}>{routeLabels.get(model) ?? model}</option>)}</datalist>{actionError && <p className="inline-error" role="alert">{actionError}</p>}<p>Routing forwards this model's usage totals to another model's row and merge groups combine rows; neither rewrites the underlying counters.</p><div className="modal-actions"><Button type="button" onClick={() => setEditing(undefined)}>Cancel</Button><Button type="submit" variant="primary" disabled={busy === `alias:${editing.model}`}>Save usage display</Button></div></form></section></div>}
     {confirmationDialog}
   </div>
 }

@@ -47,6 +47,7 @@ from .envfile_settings import (
 )
 from .models import BenchmarkSample, Deployment, DeploymentKind, ModelIdentity, RuntimeKind
 from .private_json import atomic_private_json_write
+from .prefix_affinity import PrefixAffinity
 from .runtime_file_mounts import normalize_runtime_file_mounts
 from .stream_cleanup import close_async_stream
 from .prompt_gate import PromptGates
@@ -8546,26 +8547,170 @@ class SparkDeckService:
         )
         return live_by_id[chosen]
 
+    _SHARED_PREFIX_AFFINITY_MIN_LEAD = 4
+
+    @classmethod
+    def _shared_owner_prefix_affinity_lead_limit(cls, least: int) -> int:
+        # Match Manager._prefix_affinity_lead_limit: keep cached continuations
+        # sticky through normal concurrent jitter (at least 4 above a lightly
+        # loaded sibling, scaling to +50% of least-loaded active count) while
+        # still bounding skew so one deployment cannot absorb unbounded load.
+        return max(cls._SHARED_PREFIX_AFFINITY_MIN_LEAD, (max(0, least) + 1) // 2)
+
+    @staticmethod
+    def _shared_owner_max_concurrency(deployment: dict[str, Any]) -> int | None:
+        settings = deployment.get("settings")
+        if not isinstance(settings, dict) or not settings:
+            return None
+        candidates = [settings.get("max_concurrency")]
+        controls = settings.get("launch_controls")
+        if isinstance(controls, dict):
+            candidates.append(controls.get("max_concurrency"))
+        for raw in candidates:
+            if not isinstance(raw, bool) and isinstance(raw, int) and raw > 0:
+                return raw
+        return None
+
+    def _shared_owner_affinity_context(
+        self,
+        model_id: str,
+        candidates: list[dict[str, Any]],
+        body: dict[str, Any],
+        endpoint: str,
+        caller_ip: str | None,
+    ) -> tuple[PrefixAffinity, str, list[tuple[str, int]]] | None:
+        """Build a prefix-affinity context for independent deployments sharing a model id."""
+        if len(candidates) < 2:
+            return None
+        affinity = getattr(self, "_shared_prefix_affinity", None)
+        if affinity is None:
+            affinity = self._shared_prefix_affinity = PrefixAffinity()
+        keys = affinity.keys(body, endpoint)
+        if not keys:
+            return None
+        identities = sorted(
+            (
+                str(candidate.get("id") or ""),
+                str((candidate.get("settings") or {}).get("manager_deployment_id") or ""),
+                str(candidate.get("last_deployed_at") or ""),
+                str(
+                    candidate.get("container_id")
+                    or (candidate.get("settings") or {}).get("container_id")
+                    or ""
+                ),
+                str(candidate.get("started_at") or ""),
+            )
+            for candidate in candidates
+        )
+        scope = json.dumps(
+            [
+                model_id,
+                endpoint,
+                caller_ip,
+                getattr(self.manager, "_prefix_affinity_generation", 0),
+                identities,
+            ],
+            sort_keys=True,
+        )
+        return affinity, scope, keys
+
+    @staticmethod
+    def _remember_shared_owner_affinity(
+        context: tuple[PrefixAffinity, str, list[tuple[str, int]]] | None,
+        deployment_id: str,
+    ) -> None:
+        if context is not None and deployment_id:
+            affinity, scope, keys = context
+            affinity.remember(scope, keys, deployment_id)
+
+    @staticmethod
+    def _shared_affinity_stream_error(chunk: Any) -> bool:
+        if not isinstance(chunk, str):
+            return False
+        for line in chunk.splitlines():
+            if line.startswith("data:"):
+                try:
+                    payload = json.loads(line[5:].strip())
+                except (ValueError, TypeError):
+                    continue
+                if isinstance(payload, dict) and "error" in payload:
+                    return True
+        return False
+
+    async def _remember_shared_owner_affinity_stream(
+        self,
+        stream: AsyncIterator[str],
+        context: tuple[PrefixAffinity, str, list[tuple[str, int]]],
+        deployment_id: str,
+        cancel: Any = None,
+    ) -> AsyncIterator[str]:
+        failed = False
+        completed = False
+        try:
+            async for chunk in stream:
+                failed = failed or self._shared_affinity_stream_error(chunk)
+                if isinstance(chunk, str) and "data: [DONE]" in chunk:
+                    completed = True
+                yield chunk
+            if completed and not failed and not (cancel and cancel.is_set()):
+                self._remember_shared_owner_affinity(context, deployment_id)
+        finally:
+            await close_async_stream(stream)
+
     def _select_balanced_shared_owner(
-        self, model_id: str, candidates: list[dict[str, Any]],
+        self,
+        model_id: str,
+        candidates: list[dict[str, Any]],
+        *,
+        affinity_context: tuple[PrefixAffinity, str, list[tuple[str, int]]] | None = None,
     ) -> tuple[dict[str, Any], str]:
-        """Spread shared-name traffic across live owners, least in-flight first.
+        """Spread shared-name traffic across live owners, preserving prefix cache affinity.
 
         Without a manually configured policy there is no priority to honor,
         and answering every request from the newest owner wastes the rest of
-        the fleet. The least-loaded owner wins, so concurrent requests stay
-        within one of each other; equal in-flight counts rotate through a
-        per-request-id cursor, so sequential requests alternate across the
-        owners instead of always returning to the newest one. The cursor is
-        tied to the ranking it indexes and restarts when that ranking changes,
-        so a newly deployed owner leads the next turn. The reservation here
-        also makes direct alias and source-IP traffic visible to later
-        selections; callers release the slot when the response completes.
+        the fleet. Multi-turn chat continuations stay pinned to the owner that
+        already warmed their prompt prefix (within the lead skew budget and
+        below that owner's concurrency cap). Cold first turns and non-chat
+        requests pick the least-loaded owner and rotate among ties through a
+        per-request-id cursor so new conversations spread evenly across owners.
         """
         inflight = self._model_routing_inflight
         ordered = sorted(
             candidates, key=self._balanced_owner_sort_key, reverse=True,
         )
+        by_id = {str(candidate.get("id") or ""): candidate for candidate in ordered}
+        least = min(
+            inflight.get(str(candidate.get("id") or ""), 0)
+            for candidate in ordered
+        )
+        if affinity_context is not None and len(ordered) >= 2:
+            affinity, scope, keys = affinity_context
+            preferred_id = affinity.lookup(scope, keys, list(by_id))
+            preferred = by_id.get(preferred_id) if preferred_id is not None else None
+            if preferred is not None:
+                preferred_inflight = inflight.get(preferred_id, 0)
+                max_concurrency = self._shared_owner_max_concurrency(preferred)
+                other_has_free_slot = any(
+                    cid != preferred_id
+                    and (
+                        self._shared_owner_max_concurrency(candidate) is None
+                        or inflight.get(cid, 0)
+                        < self._shared_owner_max_concurrency(candidate)
+                    )
+                    for cid, candidate in by_id.items()
+                )
+                saturated = (
+                    max_concurrency is not None
+                    and preferred_inflight >= max_concurrency
+                    and other_has_free_slot
+                )
+                within_lead = (
+                    preferred_inflight - least
+                    < self._shared_owner_prefix_affinity_lead_limit(least)
+                )
+                if not saturated and within_lead:
+                    inflight[preferred_id] = preferred_inflight + 1
+                    return preferred, preferred_id
         order = tuple(str(candidate.get("id") or "") for candidate in ordered)
         turn = self._model_routing_rotation.get(model_id)
         if turn is None or turn["order"] != order:
@@ -8573,10 +8718,6 @@ class SparkDeckService:
             self._model_routing_rotation[model_id] = turn
         cursor = turn["cursor"]
         turn["cursor"] = cursor + 1
-        least = min(
-            inflight.get(str(candidate.get("id") or ""), 0)
-            for candidate in ordered
-        )
         tied = [
             candidate for candidate in ordered
             if inflight.get(str(candidate.get("id") or ""), 0) == least
@@ -9125,6 +9266,7 @@ class SparkDeckService:
             requested_model, include_private=True,
         )
         routing_slot: str | None = None
+        shared_affinity_context: tuple[PrefixAffinity, str, list[tuple[str, int]]] | None = None
         if source_route is not None:
             source_route, deployment = await self._pin_source_route(
                 source_route, requested_model,
@@ -9138,9 +9280,8 @@ class SparkDeckService:
             else:
                 # A manually configured policy routes by priority with a
                 # concurrency overflow. Without one, no automatic priority
-                # exists: requests take turns across the live owners (least
-                # in-flight first, off by at most one) instead of stacking on
-                # the newest one.
+                # exists: new conversations take turns across live owners while
+                # multi-turn continuations stay sticky to the cached owner.
                 deployment = self._select_routed_member(
                     requested_model, candidates,
                 )
@@ -9149,8 +9290,13 @@ class SparkDeckService:
                 elif len(candidates) == 1:
                     deployment = candidates[0]
                 elif candidates:
+                    shared_affinity_context = self._shared_owner_affinity_context(
+                        requested_model, candidates, body, endpoint, caller_ip,
+                    )
                     deployment, routing_slot = self._select_balanced_shared_owner(
-                        requested_model, candidates,
+                        requested_model,
+                        candidates,
+                        affinity_context=shared_affinity_context,
                     )
             if deployment is None:
                 deployment = stored_deployment
@@ -9162,7 +9308,7 @@ class SparkDeckService:
                         # The blipped owners never reached the live
                         # selectors above, so run the same selection on
                         # them: configured priority and caps first, then
-                        # the no-policy least-in-flight balancer.
+                        # the no-policy prefix-sticky balanced selector.
                         deployment = self._select_routed_member(
                             requested_model, owners,
                         )
@@ -9171,9 +9317,14 @@ class SparkDeckService:
                         elif len(owners) == 1:
                             deployment = owners[0]
                         else:
+                            shared_affinity_context = self._shared_owner_affinity_context(
+                                requested_model, owners, body, endpoint, caller_ip,
+                            )
                             deployment, routing_slot = (
                                 self._select_balanced_shared_owner(
-                                    requested_model, owners,
+                                    requested_model,
+                                    owners,
+                                    affinity_context=shared_affinity_context,
                                 )
                             )
         if routing_slot is None and deployment is not None:
@@ -9225,11 +9376,27 @@ class SparkDeckService:
             if hasattr(result, "__aiter__"):
                 streaming = True
                 stream = self._community_observed_stream(result, observation)
+                if shared_affinity_context is not None and deployment is not None:
+                    stream = self._remember_shared_owner_affinity_stream(
+                        stream,
+                        shared_affinity_context,
+                        str(deployment.get("id") or ""),
+                        cancel,
+                    )
                 if routing_slot is not None:
                     stream = self._release_routing_slot_stream(
                         stream, routing_slot,
                     )
                 return stream
+            if (
+                shared_affinity_context is not None
+                and deployment is not None
+                and not (cancel and cancel.is_set())
+                and not (isinstance(result, dict) and "error" in result)
+            ):
+                self._remember_shared_owner_affinity(
+                    shared_affinity_context, str(deployment.get("id") or ""),
+                )
             return result
         finally:
             self._community_observation.reset(context_token)

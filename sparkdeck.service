@@ -14,6 +14,8 @@ RestartSec=5
 # llama-server can be adopted again after SparkDeck restarts.
 KillMode=process
 TimeoutStartSec=120
+TimeoutStopSec=15
+LimitNOFILE=65536:524288
 NoNewPrivileges=true
 PrivateTmp=true
 StandardOutput=journal

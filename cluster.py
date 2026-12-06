@@ -240,9 +240,14 @@ class NodeRegistry:
         controller_id: str = "",
         connection_resolver: Callable[[Any], Awaitable[Any]] | None = None,
         fabric_http: httpx.AsyncClient | None = None,
+        control_http: httpx.AsyncClient | None = None,
     ):
         self.path = Path(data_dir) / "nodes.json"
         self.http = http
+        self._default_http = http
+        # Separate control-plane probes/RPCs from long-lived inference/transfer
+        # streams so high inference concurrency cannot starve node health checks.
+        self.control_http = control_http or http
         # Manager provides a dedicated client with trust_env=False.  Falling
         # back to ``http`` keeps lightweight test callers source-compatible.
         self.fabric_http = fabric_http or http
@@ -254,6 +259,11 @@ class NodeRegistry:
         # node_id -> {"task": asyncio.Task, "details": bool} for the probe
         # currently in flight, so concurrent callers share one dial.
         self._probe_inflight: dict[str, dict] = {}
+
+    def _control_http(self) -> httpx.AsyncClient:
+        if self.http is not getattr(self, "_default_http", None):
+            return self.http
+        return getattr(self, "control_http", None) or self.http
 
     async def _connection_targets(
         self, agent_url: str, path: str,
@@ -314,7 +324,7 @@ class NodeRegistry:
             last_error: httpx.HTTPError | None = None
             for target, pinned_headers, extensions in targets:
                 try:
-                    response = await self.http.post(
+                    response = await self._control_http().post(
                         target,
                         headers=pinned_headers,
                         json={
@@ -525,7 +535,7 @@ class NodeRegistry:
             last_error: httpx.HTTPError | None = None
             for target, pinned_headers, extensions in targets:
                 try:
-                    response = await self.http.request(
+                    response = await self._control_http().request(
                         method,
                         target,
                         headers={

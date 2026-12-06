@@ -1120,6 +1120,7 @@ class SparkDeckService:
         )
         by_container = {item.get("container_name"): item for item in registered}
         cluster_state: dict[str, Any] = {}
+        cluster_state_failed = False
         if any(item.get("settings", {}).get("manager_deployment_id") for item in registered):
             try:
                 # This runs on the hot path for every proxied inference
@@ -1136,6 +1137,7 @@ class SparkDeckService:
                 )
             except Exception:
                 cluster_state = {}
+                cluster_state_failed = True
         manager_deployments = (
             cluster_state.get("deployments")
             or raw_manager_deployments
@@ -1166,9 +1168,11 @@ class SparkDeckService:
                 node["id"]: node for node in cluster_state["nodes"]
                 if isinstance(node, dict) and node.get("id")
             }
-        elif any(
-            item.get("settings", {}).get("manager_deployment_id") for item in registered
-        ) or cluster_by_container:
+        elif not cluster_state_failed and (
+            any(
+                item.get("settings", {}).get("manager_deployment_id") for item in registered
+            ) or cluster_by_container
+        ):
             try:
                 cluster_nodes = {
                     node["id"]: node for node in await self.manager.cluster_nodes()
@@ -1184,6 +1188,12 @@ class SparkDeckService:
             # Absence is authoritative when the container snapshot itself
             # succeeded, even if the separate image inventory failed.
             container_inventory_ready = bool(cluster_state.get("containers_ready"))
+        elif cluster_state_failed:
+            # Do not amplify a failed single-flight state refresh into a
+            # thundering herd of uncached Docker scans and node fan-outs.
+            containers = []
+            docker_unavailable = True
+            container_inventory_ready = False
         else:
             docker_unavailable = False
             container_inventory_ready = False
@@ -9608,7 +9618,11 @@ class SparkDeckService:
             return await factory(current)
 
         try:
-            return await self.prompt_gate.run(key, dispatch, cancel=cancel)
+            from manager import INFERENCE_QUEUE_WAIT_TIMEOUT_SECONDS
+            return await self.prompt_gate.run(
+                key, dispatch, cancel=cancel,
+                timeout=INFERENCE_QUEUE_WAIT_TIMEOUT_SECONDS,
+            )
         finally:
             pending.pop(ticket, None)
 

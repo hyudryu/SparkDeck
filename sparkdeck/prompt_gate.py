@@ -67,7 +67,7 @@ class PromptGate:
             self.active += 1
             future.set_result(PromptLease(self))
 
-    async def acquire(self, cancel=None):
+    async def acquire(self, cancel=None, timeout: float | None = None):
         if cancel is not None and cancel.is_set():
             raise _abort()
         future = asyncio.get_running_loop().create_future()
@@ -77,13 +77,37 @@ class PromptGate:
         try:
             try:
                 if watcher is not None:
-                    await asyncio.wait((future, watcher), return_when=asyncio.FIRST_COMPLETED)
+                    done, _ = await asyncio.wait(
+                        (future, watcher),
+                        timeout=timeout,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if not done:
+                        raise TimeoutError(
+                            f"prompt processing queue wait exceeded {int(timeout or 0)}s"
+                        )
                     if cancel.is_set():
                         raise _abort()
-                lease = await asyncio.shield(future)
+                    lease = await asyncio.shield(future)
+                elif timeout is not None:
+                    done, _ = await asyncio.wait(
+                        (future,),
+                        timeout=timeout,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if not done:
+                        raise TimeoutError(
+                            f"prompt processing queue wait exceeded {int(timeout)}s"
+                        )
+                    lease = await asyncio.shield(future)
+                else:
+                    lease = await asyncio.shield(future)
             finally:
                 if watcher is not None:
                     watcher.cancel()
+                    with anyio.CancelScope(shield=True):
+                        with suppress(asyncio.CancelledError):
+                            await watcher
             if cancel is not None and cancel.is_set():
                 raise _abort()
             return lease
@@ -96,8 +120,8 @@ class PromptGate:
                     self._waiting.remove(future)
             raise
 
-    async def run(self, factory, cancel=None):
-        lease = await self.acquire(cancel)
+    async def run(self, factory, cancel=None, timeout: float | None = None):
+        lease = await self.acquire(cancel, timeout=timeout)
         task = asyncio.create_task(factory())
         watcher = asyncio.create_task(cancel.wait()) if cancel is not None else None
         handed_off = False
@@ -114,6 +138,9 @@ class PromptGate:
         finally:
             if watcher is not None:
                 watcher.cancel()
+                with anyio.CancelScope(shield=True):
+                    with suppress(asyncio.CancelledError):
+                        await watcher
             if not handed_off:
                 _cancel_once(task)
                 try:
@@ -140,8 +167,8 @@ class PromptGates:
             self._gates[key] = gate
         return gate
 
-    async def run(self, key: Hashable, factory, cancel=None):
-        return await self.get(key).run(factory, cancel)
+    async def run(self, key: Hashable, factory, cancel=None, timeout: float | None = None):
+        return await self.get(key).run(factory, cancel, timeout=timeout)
 
     def refresh(self):
         """Apply setting increases to waiters in every active serving group."""

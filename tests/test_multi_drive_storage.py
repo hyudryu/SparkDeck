@@ -1048,6 +1048,30 @@ class LaunchResolutionAndApiTests(unittest.IsolatedAsyncioTestCase):
             target_drive_ids={"local": "nvme2"},
         )
 
+        # An unmounted/unavailable secondary drive must be rejected as ineligible.
+        svc.manager.model_cache_inventory = AsyncMock(return_value=[{
+            "id": "local", "name": "Controller", "online": True,
+            "virtual_nas_download_capable": True, "multi_drive_capable": True,
+            "cache_free_size": 100, "free_size": 100, "total_size": 10**11,
+            "models": [],
+            "drives": [
+                {
+                    "id": DEFAULT_DRIVE_ID, "label": "Primary", "is_primary": True,
+                    "available": True, "free_size": 100, "total_size": 10**11, "models": [],
+                },
+                {
+                    "id": "nvme2", "label": "NVMe 2", "is_primary": False,
+                    "available": False, "free_size": None, "total_size": None, "models": [],
+                },
+            ],
+        }])
+        unmounted_plan = await svc._llama_preparation_plan(
+            "org/gguf", "main", ["model-Q4_K_M.gguf"], ["local"],
+        )
+        self.assertFalse(unmounted_plan["eligible"])
+        self.assertFalse(unmounted_plan["targets"][0]["drives"][1]["download_eligible"])
+        self.assertIn("unavailable", unmounted_plan["targets"][0]["drives"][1]["download_reason"])
+
 
 if __name__ == "__main__":
     unittest.main()

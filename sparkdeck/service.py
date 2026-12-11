@@ -6808,8 +6808,13 @@ class SparkDeckService:
                     d_free = None
                 d_has_weights = drive_presence.get(d_id, False)
                 d_multi_ok = d_id == DEFAULT_DRIVE_ID or multi_capable
+                d_available = drive.get("available") is not False
                 d_capacity_reason = None
-                if (
+                if not d_available:
+                    d_capacity_reason = "Storage drive is unavailable or unmounted"
+                elif not d_is_primary and d_free is None:
+                    d_capacity_reason = "Free cache capacity is unavailable"
+                elif (
                     not has_weights
                     and required_free is not None
                     and d_free is not None

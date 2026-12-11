@@ -6831,6 +6831,7 @@ class SparkDeckService:
 
     async def deployment_preparation_preflight(
         self, deployment_id: str, node_ids: list[str],
+        target_drive_ids: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """Plan per-node weight preparation for a saved or promoted launch."""
         deployment, model, revision = await self._preparable_deployment_model(
@@ -6868,11 +6869,13 @@ class SparkDeckService:
             }
         return await self.manager.recipe_model_preparation_preflight(
             model, revision, node_ids,
+            target_drive_ids=target_drive_ids,
         )
 
     async def deployment_prepare(
         self, deployment_id: str, node_ids: list[str],
         download_node_id: str | None = None,
+        target_drive_ids: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """Queue Virtual NAS preparation for a saved or promoted launch."""
         deployment, model, revision = await self._preparable_deployment_model(
@@ -6903,6 +6906,8 @@ class SparkDeckService:
         else:
             result = await self.manager.queue_recipe_model_preparation(
                 model, revision, node_ids,
+                download_node_id=download_node_id,
+                target_drive_ids=target_drive_ids,
             )
         await self._persist_prepared_revision(deployment_id, result.get("plan"))
         return result

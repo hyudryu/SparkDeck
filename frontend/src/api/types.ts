@@ -1025,6 +1025,45 @@ export interface StorageModel {
   externally_managed?: boolean
   transferable?: boolean
   deletable?: boolean
+  drive_id?: string
+  drive_label?: string
+  drive_ids?: string[]
+}
+
+export interface StorageDrive {
+  id: string
+  label: string
+  is_primary?: boolean
+  total_size?: number | null
+  free_size?: number | null
+  models: StorageModel[]
+}
+
+export interface StorageDriveConfig {
+  id: string
+  label: string
+  path: string
+  is_primary?: boolean
+  free_size?: number | null
+  total_size?: number | null
+}
+
+export interface StorageDiskCandidate {
+  mountpoint: string
+  device: string
+  fstype: string
+  label: string
+  total_bytes: number
+  free_bytes: number
+  used_bytes: number
+  suggested_cache_path: string
+  configured_drive_ids: string[]
+}
+
+export interface StorageNodeDisksResponse {
+  node_id: string
+  disks: StorageDiskCandidate[]
+  drives: StorageDriveConfig[]
 }
 
 export interface StorageNode {
@@ -1032,10 +1071,12 @@ export interface StorageNode {
   name: string
   online: boolean
   hidden_from_dashboard?: boolean
+  multi_drive_capable?: boolean
   total_size?: number | null
   cache_free_size?: number | null
   free_size?: number | null
   models: StorageModel[]
+  drives?: StorageDrive[]
 }
 
 export interface StorageTransferJob {
@@ -1043,8 +1084,14 @@ export interface StorageTransferJob {
   model_id: string
   source_node_id: string
   source_node_name: string
+  source_drive_id?: string
+  source_drive_label?: string
   target_node_id: string
   target_node_name: string
+  target_drive_id?: string
+  target_drive_label?: string
+  transfer_mode?: 'copy' | 'move'
+  is_local_transfer?: boolean
   status: string
   kind?: 'download' | 'transfer'
   // Running downloads require a node agent that can stop its managed writer.
@@ -1077,9 +1124,31 @@ export interface StorageState {
   instructions: string[]
 }
 
+export interface StoragePreflightDrive {
+  id: string
+  label: string
+  is_primary?: boolean
+  free_bytes?: number | null
+  total_bytes?: number | null
+  has_required_weights?: boolean
+  has_model_cache?: boolean
+  has_partial_model_cache?: boolean
+  eligible: boolean
+  reason?: string | null
+  download_eligible?: boolean
+  download_reason?: string | null
+  download_required_free_bytes?: number | null
+  transfer_after_download_eligible?: boolean
+  transfer_after_download_reason?: string | null
+}
+
 export interface StorageTransferPreflightTarget {
   node_id: string
   node_name: string
+  drive_id?: string
+  drive_label?: string
+  recommended_drive_id?: string
+  drives?: StoragePreflightDrive[]
   eligible: boolean
   reason?: string | null
   free_bytes?: number | null
@@ -1212,7 +1281,12 @@ export interface RecipeUpdateInput {
 export interface CreateStorageTransferInput {
   model_id: string
   source_node_id: string
-  target_node_ids: string[]
+  source_drive_id?: string
+  target_node_ids?: string[]
+  target_drive_id?: string
+  target_drive_ids?: Record<string, string>
+  targets?: Array<{ node_id: string; drive_id?: string }>
+  mode?: 'copy' | 'move'
   revision?: string
 }
 

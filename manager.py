@@ -75,6 +75,20 @@ from sparkdeck.download_throttle import (
     capped_transfer_timeout_seconds,
     parse_bandwidth_mbps,
 )
+from sparkdeck.storage_drives import (
+    DEFAULT_DRIVE_ID,
+    DEFAULT_DRIVE_LABEL,
+    StorageDriveConfig,
+    add_storage_drive,
+    configured_drives as resolve_configured_drives,
+    discover_mounted_disks,
+    drive_usage,
+    find_drive,
+    normalize_storage_drives,
+    remove_storage_drive,
+    update_storage_drive,
+    validate_drive_id,
+)
 from sparkdeck.virtual_nas import (
     TRANSFER_STAGING_RESERVE_BYTES,
     VIRTUAL_NAS_DOWNLOAD_CAPABILITY,
@@ -83,7 +97,9 @@ from sparkdeck.virtual_nas import (
     VIRTUAL_NAS_DOWNLOAD_BASELINE_CAPABILITY,
     VIRTUAL_NAS_DIRECT_TRANSFER_CAPABILITY,
     VIRTUAL_NAS_FILES_DOWNLOAD_CAPABILITY,
+    VIRTUAL_NAS_MULTI_DRIVE_CAPABILITY,
     VirtualNAS,
+    _is_complete_repository,
     cached_download_bytes,
     download_required_free_bytes,
     holds_requested_revision,
@@ -114,6 +130,9 @@ DEFAULT_SETTINGS = {
     "idle_timeout_seconds": 30,  # 0 disables auto-stop
     "vllm_image": "nvcr.io/nvidia/vllm:26.03.post1-py3",
     "hf_cache": DEFAULT_HF_CACHE,
+    # Additional Hugging Face cache drives configured on this machine:
+    # list of {"id": str, "label": str, "path": str}.
+    "storage_drives": [],
     # Stored server-side and never returned by the settings/state APIs. An
     # empty value falls back to the process environment or the HF cache token.
     "hf_token": "",
@@ -1098,6 +1117,7 @@ class Manager:
             ),
             internet_transfer_lock=self.internet_transfer_lock,
             dispatched_download_lock=self.dispatched_download_lock,
+            drives_provider=self.configured_storage_drives,
         )
         # Embedding inference keeps its own virtual environment and worker
         # processes: the controller's dependency set stays untouched, and a
@@ -1564,6 +1584,7 @@ class Manager:
                 IMAGE_PULL_BANDWIDTH_CAPABILITY,
                 VIRTUAL_NAS_FILES_DOWNLOAD_CAPABILITY,
                 VIRTUAL_NAS_DIRECT_TRANSFER_CAPABILITY,
+                VIRTUAL_NAS_MULTI_DRIVE_CAPABILITY,
                 FAN_TEMPERATURE_OVERRIDE_CAPABILITY,
                 RUNTIME_FILE_MOUNTS_CAPABILITY,
     TENSORFOLD_CAPABILITY,
@@ -2338,6 +2359,169 @@ class Manager:
     def virtual_nas_enabled(self) -> bool:
         return bool(self.settings.get("virtual_nas_enabled", False))
 
+    def configured_storage_drives(self) -> list[StorageDriveConfig]:
+        """Return this node's ordered storage drives (primary first)."""
+        primary = str(self.settings.get("hf_cache") or DEFAULT_HF_CACHE)
+        extras = self.settings.get("storage_drives")
+        return resolve_configured_drives(primary, extras if isinstance(extras, list) else [])
+
+    def local_storage_drives(self) -> list[dict]:
+        """Return configured drives on this node with live disk capacity."""
+        items: list[dict] = []
+        for drive in self.configured_storage_drives():
+            free_bytes, total_bytes = drive_usage(drive.path)
+            items.append({
+                **drive.to_config_dict(),
+                "free_size": free_bytes,
+                "total_size": total_bytes,
+            })
+        return items
+
+    def local_discover_disks(self) -> list[dict]:
+        """Discover mounted real disks on this machine."""
+        return discover_mounted_disks(self.configured_storage_drives())
+
+    async def add_local_storage_drive(
+        self, *, label: str, path: str, drive_id: str | None = None,
+    ) -> dict:
+        async with self.lock:
+            primary = str(self.settings.get("hf_cache") or DEFAULT_HF_CACHE)
+            updated, entry = await asyncio.to_thread(
+                add_storage_drive,
+                self.settings.get("storage_drives"),
+                primary,
+                label=label,
+                path=path,
+                drive_id=drive_id,
+            )
+            self.settings["storage_drives"] = updated
+            self._save_settings()
+        self._invalidate_virtual_nas_nodes()
+        return {"ok": True, "drive": entry, "drives": await asyncio.to_thread(self.local_storage_drives)}
+
+    async def update_local_storage_drive(self, drive_id: str, *, label: str) -> dict:
+        async with self.lock:
+            primary = str(self.settings.get("hf_cache") or DEFAULT_HF_CACHE)
+            updated, entry = update_storage_drive(
+                self.settings.get("storage_drives"),
+                primary,
+                drive_id,
+                label=label,
+            )
+            self.settings["storage_drives"] = updated
+            self._save_settings()
+        self._invalidate_virtual_nas_nodes()
+        return {"ok": True, "drive": entry, "drives": await asyncio.to_thread(self.local_storage_drives)}
+
+    async def remove_local_storage_drive(self, drive_id: str) -> dict:
+        target = validate_drive_id(drive_id)
+        if any(
+            job.get("status") in {"queued", "running"}
+            and (
+                (job.get("source_node_id") == LOCAL_NODE_ID and validate_drive_id(job.get("source_drive_id")) == target)
+                or (job.get("target_node_id") == LOCAL_NODE_ID and validate_drive_id(job.get("target_drive_id")) == target)
+            )
+            for job in self.virtual_nas.list_transfers()["items"]
+        ):
+            raise RuntimeError("cannot remove a drive while a transfer or download is active on it")
+        async with self.lock:
+            primary = str(self.settings.get("hf_cache") or DEFAULT_HF_CACHE)
+            updated = remove_storage_drive(
+                self.settings.get("storage_drives"), primary, target,
+            )
+            self.settings["storage_drives"] = updated
+            self._save_settings()
+        self._invalidate_virtual_nas_nodes()
+        return {"ok": True, "removed_drive_id": target, "drives": await asyncio.to_thread(self.local_storage_drives)}
+
+    async def _require_multi_drive_agent(self, node_id: str) -> None:
+        if node_id == LOCAL_NODE_ID:
+            return
+        node = self.node_registry.get(node_id)
+        if not node:
+            raise LookupError(f"unknown node_id '{node_id}'")
+        status = await self.node_registry.probe(node, force=True)
+        if not status.get("online"):
+            raise RuntimeError(f"node '{node.get('name', node_id)}' is offline")
+        if VIRTUAL_NAS_MULTI_DRIVE_CAPABILITY not in (status.get("capabilities") or []):
+            raise RuntimeError(
+                f"node '{node.get('name', node_id)}' must be updated before "
+                "managing multiple storage drives"
+            )
+
+    async def node_storage_disks(self, node_id: str) -> dict:
+        node_id = str(node_id or LOCAL_NODE_ID).strip()
+        if node_id == LOCAL_NODE_ID:
+            disks, drives = await asyncio.gather(
+                asyncio.to_thread(self.local_discover_disks),
+                asyncio.to_thread(self.local_storage_drives),
+            )
+            return {"node_id": LOCAL_NODE_ID, "disks": disks, "drives": drives}
+        await self._require_multi_drive_agent(node_id)
+        payload = await self.node_registry.request(
+            node_id, "GET", "/api/agent/storage/disks", timeout=30,
+        )
+        return {
+            "node_id": node_id,
+            "disks": list((payload or {}).get("disks") or []),
+            "drives": list((payload or {}).get("drives") or []),
+        }
+
+    async def node_storage_drives(self, node_id: str) -> dict:
+        node_id = str(node_id or LOCAL_NODE_ID).strip()
+        if node_id == LOCAL_NODE_ID:
+            drives = await asyncio.to_thread(self.local_storage_drives)
+            return {"node_id": LOCAL_NODE_ID, "drives": drives}
+        await self._require_multi_drive_agent(node_id)
+        payload = await self.node_registry.request(
+            node_id, "GET", "/api/agent/storage/drives", timeout=30,
+        )
+        return {"node_id": node_id, "drives": list((payload or {}).get("drives") or [])}
+
+    async def add_node_storage_drive(
+        self, node_id: str, *, label: str, path: str, drive_id: str | None = None,
+    ) -> dict:
+        node_id = str(node_id or LOCAL_NODE_ID).strip()
+        if node_id == LOCAL_NODE_ID:
+            result = await self.add_local_storage_drive(
+                label=label, path=path, drive_id=drive_id,
+            )
+            return {**result, "node_id": LOCAL_NODE_ID}
+        await self._require_multi_drive_agent(node_id)
+        body: dict[str, Any] = {"label": label, "path": path}
+        if drive_id is not None:
+            body["id"] = drive_id
+        payload = await self.node_registry.request(
+            node_id, "POST", "/api/agent/storage/drives",
+            json_body=body, timeout=30,
+        )
+        self._invalidate_virtual_nas_nodes()
+        return {**(payload or {}), "node_id": node_id}
+
+    async def remove_node_storage_drive(self, node_id: str, drive_id: str) -> dict:
+        node_id = str(node_id or LOCAL_NODE_ID).strip()
+        target = validate_drive_id(drive_id)
+        if node_id == LOCAL_NODE_ID:
+            result = await self.remove_local_storage_drive(target)
+            return {**result, "node_id": LOCAL_NODE_ID}
+        if any(
+            job.get("status") in {"queued", "running"}
+            and (
+                (job.get("source_node_id") == node_id and validate_drive_id(job.get("source_drive_id")) == target)
+                or (job.get("target_node_id") == node_id and validate_drive_id(job.get("target_drive_id")) == target)
+            )
+            for job in self.virtual_nas.list_transfers()["items"]
+        ):
+            raise RuntimeError("cannot remove a drive while a transfer or download is active on it")
+        await self._require_multi_drive_agent(node_id)
+        payload = await self.node_registry.request(
+            node_id, "DELETE",
+            f"/api/agent/storage/drives/{quote(target, safe='')}",
+            timeout=30,
+        )
+        self._invalidate_virtual_nas_nodes()
+        return {**(payload or {}), "node_id": node_id}
+
     async def virtual_nas_inventory(self) -> dict:
         instructions = [
             "Enable Virtual NAS to copy complete Hugging Face model caches between paired nodes.",
@@ -2372,13 +2556,20 @@ class Manager:
             for job in transfer_items
         ) or any(completed_after_cache(job) for job in transfer_items)
         nodes, sampled_at = await self._virtual_nas_nodes(force=refresh_nodes)
-        models_by_node = {
-            str(node.get("id")): {
+        models_by_node_drive: dict[tuple[str, str], dict[str, dict]] = {}
+        models_by_node: dict[str, dict[str, dict]] = {}
+        for node in nodes:
+            node_key = str(node.get("id"))
+            models_by_node[node_key] = {
                 str(model.get("model_id")): model
                 for model in node.get("models") or []
             }
-            for node in nodes
-        }
+            for drive in node.get("drives") or []:
+                drive_key = validate_drive_id(drive.get("id"))
+                models_by_node_drive[(node_key, drive_key)] = {
+                    str(model.get("model_id")): model
+                    for model in drive.get("models") or []
+                }
         jobs = []
         active_job_ids = set()
         for job in transfer_items:
@@ -2387,9 +2578,16 @@ class Manager:
                 job.get("kind") == "download"
                 and job.get("status") in {"queued", "running"}
             ):
-                model = models_by_node.get(
-                    str(job.get("target_node_id")), {}
-                ).get(str(job.get("model_id")))
+                target_node_key = str(job.get("target_node_id"))
+                target_drive_key = validate_drive_id(job.get("target_drive_id"))
+                model = (
+                    models_by_node_drive.get((target_node_key, target_drive_key), {})
+                    .get(str(job.get("model_id")))
+                )
+                if model is None and target_drive_key == DEFAULT_DRIVE_ID:
+                    model = models_by_node.get(target_node_key, {}).get(
+                        str(job.get("model_id"))
+                    )
                 if model is not None:
                     total = max(0, int(job.get("bytes_total") or 0))
                     if job.get("selected_files"):
@@ -2953,14 +3151,26 @@ class Manager:
 
         async def inventory_for(node: dict) -> dict:
             models: list[dict] = []
+            drives: list[dict] = []
             cache_free: int | None = None
             online = bool(node.get("online"))
             if online:
                 try:
                     if node.get("id") == LOCAL_NODE_ID:
+                        raw_drives = await asyncio.to_thread(
+                            self.virtual_nas.drives_inventory
+                        )
+                        if isinstance(raw_drives, list):
+                            drives = [
+                                dict(item) for item in raw_drives
+                                if isinstance(item, dict)
+                            ]
                         models = await asyncio.to_thread(self.virtual_nas.inventory)
                         cache_free = self._byte_count(
-                            await asyncio.to_thread(self.virtual_nas.free_bytes)
+                            drives[0].get("free_size")
+                            if drives else await asyncio.to_thread(
+                                self.virtual_nas.free_bytes
+                            )
                         )
                     else:
                         payload = await self.node_registry.request(
@@ -2969,6 +3179,12 @@ class Manager:
                         )
                         models = list((payload or {}).get("models") or [])
                         cache_free = self._byte_count((payload or {}).get("free_size"))
+                        raw_drives = (payload or {}).get("drives")
+                        if isinstance(raw_drives, list) and raw_drives:
+                            drives = [
+                                dict(item) for item in raw_drives
+                                if isinstance(item, dict)
+                            ]
                 except Exception:
                     online = False
             disk = node.get("disk") or {}
@@ -2981,6 +3197,19 @@ class Manager:
             raw_total = disk.get("total")
             if raw_total is None:
                 raw_total = disk.get("total_bytes")
+            resolved_total = self._byte_count(raw_total)
+            resolved_free = (
+                cache_free if cache_free is not None else self._byte_count(raw_free)
+            )
+            if not drives:
+                drives = [{
+                    "id": DEFAULT_DRIVE_ID,
+                    "label": DEFAULT_DRIVE_LABEL,
+                    "is_primary": True,
+                    "free_size": resolved_free,
+                    "total_size": resolved_total,
+                    "models": models,
+                }]
             return {
                 "id": node.get("id"), "name": node.get("name"),
                 "online": online,
@@ -2995,10 +3224,16 @@ class Manager:
                     or VIRTUAL_NAS_DOWNLOAD_CAPABILITY
                     in (node.get("capabilities") or [])
                 ),
-                "total_size": self._byte_count(raw_total),
+                "multi_drive_capable": bool(
+                    node.get("id") == LOCAL_NODE_ID
+                    or VIRTUAL_NAS_MULTI_DRIVE_CAPABILITY
+                    in (node.get("capabilities") or [])
+                ),
+                "total_size": resolved_total,
                 "cache_free_size": cache_free,
-                "free_size": cache_free if cache_free is not None else self._byte_count(raw_free),
+                "free_size": resolved_free,
                 "models": models,
+                "drives": drives,
             }
 
         nodes = await asyncio.gather(*(inventory_for(node) for node in cluster_nodes))
@@ -3012,9 +3247,17 @@ class Manager:
         The Hub tree lookup is best-effort display enrichment: any failure
         simply omits ``expected_size_bytes`` and never fails the inventory.
         """
+        def iter_node_models(node: dict):
+            yield from (node.get("models") or [])
+            raw_drives = node.get("drives")
+            if isinstance(raw_drives, list):
+                for drive in raw_drives:
+                    if isinstance(drive, dict):
+                        yield from (drive.get("models") or [])
+
         targets: dict[tuple[str, str, tuple[str, ...]], None] = {}
         for node in nodes:
-            for model in node.get("models") or []:
+            for model in iter_node_models(node):
                 if not model.get("partial") or model.get("externally_managed"):
                     continue
                 model_id = str(model.get("model_id") or "")
@@ -3051,7 +3294,7 @@ class Manager:
         ))
         expected = dict(zip(targets, results))
         for node in nodes:
-            for model in node.get("models") or []:
+            for model in iter_node_models(node):
                 if not model.get("partial") or model.get("externally_managed"):
                     continue
                 key = (
@@ -3158,10 +3401,21 @@ class Manager:
         workflow_id: str | None = None,
         workflow_node_ids: list[str] | None = None,
         requested_revision: str | None = None,
+        *,
+        source_drive_id: str | None = None,
+        target_drive_ids: dict[str, str] | None = None,
+        target_drive_id: str | None = None,
+        transfer_targets: list[dict[str, str]] | None = None,
+        mode: str = "copy",
     ) -> dict:
         result = await self.virtual_nas.queue_transfer(
             model_id, source_node_id, target_node_ids, revision,
             workflow_id, workflow_node_ids, requested_revision,
+            source_drive_id=source_drive_id,
+            target_drive_ids=target_drive_ids,
+            target_drive_id=target_drive_id,
+            transfer_targets=transfer_targets,
+            mode=mode,
         )
         jobs = [self._public_virtual_nas_job(job) for job in result["jobs"]]
         return {"job_ids": result["job_ids"], "jobs": jobs}
@@ -3208,13 +3462,41 @@ class Manager:
 
     async def queue_virtual_nas_download(
         self, model_id: str, node_id: str, revision: str | None = None,
+        *, drive_id: str | None = None, allow_fresh: bool = False,
     ) -> dict:
-        """Queue a resumable Hub download for an existing partial cache."""
+        """Queue a resumable (or fresh) Hub download to a node/drive."""
         model_id = validate_model_id(model_id)
         node_id = str(node_id or "").strip()
         if not node_id:
             raise ValueError("node_id must not be empty")
+        explicit_drive = validate_drive_id(drive_id) if drive_id is not None else None
         requested_revision = validate_revision(revision) if revision is not None else None
+        if allow_fresh:
+            target_drive = explicit_drive or DEFAULT_DRIVE_ID
+            requested_revision = requested_revision or "main"
+            resolution = await self.virtual_nas.resolve_download_revision(
+                model_id, requested_revision,
+            )
+            resolved_revision = validate_revision(resolution.get("resolved_revision"))
+            size_bytes = self._byte_count(resolution.get("size_bytes"))
+            if not size_bytes:
+                raise RuntimeError("Hugging Face reported an empty model repository")
+            result = await self.virtual_nas.queue_download_and_transfer(
+                model_id,
+                resolved_revision,
+                node_id,
+                [],
+                size_bytes,
+                requested_revision=requested_revision,
+                require_partial_cache=False,
+                target_drive_ids={node_id: target_drive},
+            )
+            jobs = [self._public_virtual_nas_job(job) for job in result["jobs"]]
+            return {
+                "job_ids": result["job_ids"],
+                "jobs": jobs,
+                "resolved_revision": resolved_revision,
+            }
         # Resuming work that is already queued or running must return that job.
         # The Storage page renders active work from the response, so answering
         # with a conflict would leave the user staring at a disabled control
@@ -3287,11 +3569,21 @@ class Manager:
             target_node = next((
                 item for item in nodes if str(item.get("id")) == node_id
             ), None)
+            if explicit_drive is not None and target_node is not None:
+                drive_entry = next((
+                    d for d in (target_node.get("drives") or [])
+                    if validate_drive_id(d.get("id")) == explicit_drive
+                ), None)
+                candidate_models = (drive_entry or {}).get("models", [])
+            else:
+                candidate_models = (target_node or {}).get("models", [])
             partial_model = next((
-                item for item in (target_node or {}).get("models", [])
+                item for item in candidate_models
                 if item.get("model_id") == model_id
                 and (item.get("partial") or item.get("has_partial_download"))
             ), None)
+            if partial_model is not None and explicit_drive is None:
+                explicit_drive = validate_drive_id(partial_model.get("drive_id"))
             if partial_model is not None:
                 candidate_requested = requested_revision or partial_model.get("revision")
                 if candidate_requested is not None:
@@ -3389,6 +3681,11 @@ class Manager:
             raise RuntimeError(
                 str(target.get("download_reason") or "node is not eligible for download")
             )
+        resume_drive_kwargs = (
+            {"target_drive_ids": {node_id: explicit_drive}}
+            if explicit_drive is not None and explicit_drive != DEFAULT_DRIVE_ID
+            else {}
+        )
         if selective_resume:
             # A selected-quantization partial resumes file-scoped: the Hub is
             # never asked for the repository's other quantizations, so
@@ -3416,6 +3713,7 @@ class Manager:
                         "download_cache_baseline_bytes"
                     ),
                     files=selective_resume,
+                    **resume_drive_kwargs,
                 )
             except ValueError as exc:
                 adopted = self._adopt_live_download(
@@ -3443,6 +3741,7 @@ class Manager:
                 download_cache_baseline_bytes=resolution.get(
                     "download_cache_baseline_bytes"
                 ),
+                **resume_drive_kwargs,
             )
         except ValueError as exc:
             return self._adopt_live_download(
@@ -3454,6 +3753,7 @@ class Manager:
 
     async def queue_selected_model_files(
         self, plan: dict, node_id: str, files: list[str],
+        *, drive_id: str | None = None,
     ) -> dict:
         """Queue one file-scoped Hub download as a durable transfer job.
 
@@ -3472,11 +3772,17 @@ class Manager:
                 f"node '{node_id}' does not support selective model file downloads; "
                 "update its SparkDeck agent"
             )
+        drive_kwargs = (
+            {"target_drive_ids": {node_id: validate_drive_id(drive_id)}}
+            if drive_id is not None and validate_drive_id(drive_id) != DEFAULT_DRIVE_ID
+            else {}
+        )
         result = await self.virtual_nas.queue_download_and_transfer(
             plan["model_id"], plan["resolved_revision"], node_id, [],
             plan["download"]["size_bytes"],
             requested_revision=plan["revision"],
             files=files,
+            **drive_kwargs,
         )
         jobs = [self._public_virtual_nas_job(job) for job in result["jobs"]]
         return {"job_ids": result["job_ids"], "jobs": jobs}
@@ -3691,15 +3997,23 @@ class Manager:
         self, model_id: str, revision: str | None = None,
         resolved_download: dict | None = None,
         files: list[str] | None = None,
+        target_drive_ids: dict[str, str] | None = None,
     ) -> dict:
         """Return authoritative recipe-transfer choices without exposing paths.
 
         ``files`` narrows the pull to a selected file set (a GGUF quantization),
         so capacity gates charge exactly what will be downloaded instead of the
-        whole repository.
+        whole repository. ``target_drive_ids`` overrides the evaluated drive on
+        any named node; when omitted, each node evaluates its primary drive (or
+        recommends a secondary drive with space when multiple drives exist).
         """
         model_id = validate_model_id(model_id)
         required_revision = validate_revision(revision)
+        requested_drives = {
+            str(k): validate_drive_id(v)
+            for k, v in (target_drive_ids or {}).items()
+            if k
+        }
         nodes = await self.model_cache_inventory()
         active_jobs = {}
         conflicting_jobs = {}
@@ -3773,6 +4087,7 @@ class Manager:
                 sources.append({
                     "node_id": node.get("id"),
                     "node_name": node.get("name"),
+                    "drive_id": validate_drive_id(model.get("drive_id")),
                     "size_bytes": self._byte_count(model.get("size_bytes")),
                 })
         sources.sort(key=lambda item: (item["size_bytes"], str(item["node_id"])))
@@ -3788,137 +4103,221 @@ class Manager:
         targets = []
         for node in nodes:
             node_id = node.get("id")
-            existing = next((
+            node_drives = list(node.get("drives") or [])
+            if not node_drives:
+                node_drives = [{
+                    "id": DEFAULT_DRIVE_ID,
+                    "label": DEFAULT_DRIVE_LABEL,
+                    "is_primary": True,
+                    "free_size": node.get("cache_free_size"),
+                    "total_size": node.get("total_size"),
+                    "models": list(node.get("models") or []),
+                }]
+            explicit_drive_id = requested_drives.get(str(node_id))
+            existing_any = next((
                 item for item in node.get("models", [])
                 if item.get("model_id") == model_id
             ), None)
-            # Transfers stage and extract on the Hugging Face cache mount.
-            # Generic node-disk telemetry is display-only and must never make
-            # a transfer eligible when the cache mount did not report space.
-            free_bytes = self._byte_count(node.get("cache_free_size"))
-            cached_bytes = partial_download_size_bytes(
-                existing, resolved_revision,
-            )
-            if (
-                resolved_download
-                and resolved_download.get("resume_node_id") == node_id
-                and resolved_download.get("download_cache_baseline_bytes") is not None
-            ):
-                cached_bytes = cached_download_bytes(
-                    existing,
-                    resolved_download.get("download_cache_baseline_bytes"),
+            has_required_weights = bool(existing_any and (
+                self._model_has_pinned_revision(
+                    existing_any, required_revision, resolved_revision,
                 )
-            node_download_required_free = (
-                download_required_free_bytes(download_size, cached_bytes)
-                if download_size else None
-            )
+                or (
+                    not self.virtual_nas_enabled()
+                    and not existing_any.get("partial")
+                    and required_revision in (existing_any.get("revisions") or [])
+                )
+            ))
             active = active_jobs.get(node_id)
             conflicting = conflicting_jobs.get(node_id)
             conflict_reason = (
                 "Another revision of this model is already being prepared"
                 if conflicting else None
             )
-            has_required_weights = bool(existing and (
-                self._model_has_pinned_revision(
-                    existing, required_revision, resolved_revision,
+            drive_options: list[dict] = []
+            for drive in node_drives:
+                d_id = validate_drive_id(drive.get("id"))
+                d_label = str(drive.get("label") or (DEFAULT_DRIVE_LABEL if d_id == DEFAULT_DRIVE_ID else d_id))
+                d_is_primary = bool(drive.get("is_primary", d_id == DEFAULT_DRIVE_ID))
+                d_models = list(drive.get("models") or [])
+                d_existing = next((
+                    item for item in d_models if item.get("model_id") == model_id
+                ), None)
+                d_free = self._byte_count(
+                    node.get("cache_free_size")
+                    if d_is_primary and drive.get("free_size") is None
+                    else drive.get("free_size")
                 )
-                or (
-                    not self.virtual_nas_enabled()
-                    and not existing.get("partial")
-                    and required_revision in (existing.get("revisions") or [])
+                if d_is_primary and node.get("cache_free_size") is None:
+                    # Preserve strict cache-mount telemetry rule for primary drive.
+                    d_free = None
+                d_total = self._byte_count(drive.get("total_size"))
+                d_cached = partial_download_size_bytes(d_existing, resolved_revision)
+                if (
+                    resolved_download
+                    and resolved_download.get("resume_node_id") == node_id
+                    and resolved_download.get("download_cache_baseline_bytes") is not None
+                    and (d_existing is not None or d_is_primary)
+                ):
+                    d_cached = cached_download_bytes(
+                        d_existing,
+                        resolved_download.get("download_cache_baseline_bytes"),
+                    )
+                d_download_required = (
+                    download_required_free_bytes(download_size, d_cached)
+                    if download_size else None
                 )
-            ))
-            eligible = True
-            reason = None
-            if not self.virtual_nas_enabled():
-                eligible = False
-                reason = "Virtual NAS is disabled"
-            elif source is None:
-                eligible = False
-                reason = f"No online node has complete revision {required_revision}"
-            elif node_id == source["node_id"]:
+                d_has_required = bool(d_existing and (
+                    self._model_has_pinned_revision(
+                        d_existing, required_revision, resolved_revision,
+                    )
+                    or (
+                        not self.virtual_nas_enabled()
+                        and not d_existing.get("partial")
+                        and required_revision in (d_existing.get("revisions") or [])
+                    )
+                ))
+                d_multi_ok = d_id == DEFAULT_DRIVE_ID or bool(node.get("multi_drive_capable"))
+                d_dl_ok = True
+                d_dl_reason = None
+                if not self.virtual_nas_enabled():
+                    d_dl_ok, d_dl_reason = False, "Virtual NAS is disabled"
+                elif has_required_weights:
+                    d_dl_ok, d_dl_reason = False, "Required model weights are already available"
+                elif download_error:
+                    d_dl_ok, d_dl_reason = False, download_error
+                elif d_download_required is None:
+                    d_dl_ok, d_dl_reason = False, "Hugging Face download size is unavailable"
+                elif not node.get("online"):
+                    d_dl_ok, d_dl_reason = False, "Node is offline"
+                elif active is not None:
+                    d_dl_ok, d_dl_reason = False, f"Model preparation already {active['status']}"
+                elif conflicting is not None:
+                    d_dl_ok, d_dl_reason = False, conflict_reason
+                elif not node.get("virtual_nas_download_capable"):
+                    d_dl_ok, d_dl_reason = False, "Node must be updated before downloading from Hugging Face"
+                elif not d_multi_ok:
+                    d_dl_ok, d_dl_reason = False, "Node must be updated before downloading to a secondary drive"
+                elif d_free is None:
+                    d_dl_ok, d_dl_reason = False, "Free cache capacity is unavailable"
+                elif d_free < d_download_required:
+                    d_dl_ok, d_dl_reason = False, "Not enough free cache space for the Hugging Face download"
+
+                d_tx_ok = True
+                d_tx_reason = None
+                if not self.virtual_nas_enabled():
+                    d_tx_ok, d_tx_reason = False, "Virtual NAS is disabled"
+                elif source is None:
+                    d_tx_ok, d_tx_reason = False, f"No online node has complete revision {required_revision}"
+                elif node_id == source["node_id"] and d_id == source.get("drive_id", DEFAULT_DRIVE_ID):
+                    d_tx_ok, d_tx_reason = False, "Required model weights are already available"
+                elif d_existing is not None:
+                    d_tx_ok, d_tx_reason = False, "A cache for this model already exists on the target"
+                elif not node.get("online"):
+                    d_tx_ok, d_tx_reason = False, "Node is offline"
+                elif active is not None:
+                    d_tx_ok, d_tx_reason = False, f"Transfer already {active['status']}"
+                elif conflicting is not None:
+                    d_tx_ok, d_tx_reason = False, conflict_reason
+                elif not d_multi_ok:
+                    d_tx_ok, d_tx_reason = False, "Node must be updated before transferring to a secondary drive"
+                elif d_free is None:
+                    d_tx_ok, d_tx_reason = False, "Free cache capacity is unavailable"
+                elif required_free is not None and d_free < required_free:
+                    d_tx_ok, d_tx_reason = False, "Not enough free cache space"
+
+                d_tad_ok = True
+                d_tad_reason = None
+                if has_required_weights:
+                    d_tad_ok, d_tad_reason = False, "Required model weights are already available"
+                elif download_error or transfer_after_download_required_free is None:
+                    d_tad_ok, d_tad_reason = False, download_error or "Hugging Face download size is unavailable"
+                elif d_existing is not None:
+                    d_tad_ok, d_tad_reason = False, "A cache for this model already exists on the target"
+                elif not node.get("online"):
+                    d_tad_ok, d_tad_reason = False, "Node is offline"
+                elif active is not None:
+                    d_tad_ok, d_tad_reason = False, f"Model preparation already {active['status']}"
+                elif conflicting is not None:
+                    d_tad_ok, d_tad_reason = False, conflict_reason
+                elif not d_multi_ok:
+                    d_tad_ok, d_tad_reason = False, "Node must be updated before transferring to a secondary drive"
+                elif d_free is None:
+                    d_tad_ok, d_tad_reason = False, "Free cache capacity is unavailable"
+                elif d_free < transfer_after_download_required_free:
+                    d_tad_ok, d_tad_reason = False, "Not enough free cache space for Virtual NAS staging"
+
+                drive_options.append({
+                    "id": d_id,
+                    "label": d_label,
+                    "is_primary": d_is_primary,
+                    "free_bytes": d_free,
+                    "total_bytes": d_total,
+                    "has_required_weights": d_has_required,
+                    "has_model_cache": d_existing is not None,
+                    "has_partial_model_cache": bool(d_existing and (
+                        d_existing.get("partial") or d_existing.get("has_partial_download")
+                    )),
+                    "eligible": d_tx_ok,
+                    "reason": d_tx_reason,
+                    "download_eligible": d_dl_ok,
+                    "download_reason": d_dl_reason,
+                    "download_required_free_bytes": d_download_required,
+                    "transfer_after_download_eligible": d_tad_ok,
+                    "transfer_after_download_reason": d_tad_reason,
+                })
+
+            # Choose the active drive for this node: explicit selection first,
+            # then primary if eligible (or single-drive), otherwise the first
+            # eligible secondary drive with the most free space.
+            if explicit_drive_id is not None:
+                selected_drive = next(
+                    (d for d in drive_options if d["id"] == explicit_drive_id),
+                    None,
+                )
+                if selected_drive is None:
+                    raise LookupError(
+                        f"storage drive '{explicit_drive_id}' not found on node '{node_id}'"
+                    )
+            else:
+                primary_opt = drive_options[0]
+                if len(drive_options) == 1:
+                    selected_drive = primary_opt
+                elif primary_opt["has_required_weights"] or primary_opt["eligible"] or primary_opt["download_eligible"] or primary_opt["transfer_after_download_eligible"]:
+                    selected_drive = primary_opt
+                else:
+                    fit_candidates = [
+                        d for d in drive_options[1:]
+                        if d["eligible"] or d["download_eligible"] or d["transfer_after_download_eligible"]
+                    ]
+                    if fit_candidates:
+                        fit_candidates.sort(key=lambda d: -(d.get("free_bytes") or 0))
+                        selected_drive = fit_candidates[0]
+                    else:
+                        selected_drive = primary_opt
+
+            free_bytes = selected_drive["free_bytes"]
+            node_download_required_free = selected_drive["download_required_free_bytes"]
+            eligible = selected_drive["eligible"]
+            reason = selected_drive["reason"]
+            download_eligible = selected_drive["download_eligible"]
+            download_reason = selected_drive["download_reason"]
+            transfer_after_download_eligible = selected_drive["transfer_after_download_eligible"]
+            transfer_after_download_reason = selected_drive["transfer_after_download_reason"]
+            if (
+                source is not None
+                and node_id == source["node_id"]
+                and selected_drive["id"] == source.get("drive_id", DEFAULT_DRIVE_ID)
+            ):
                 eligible = False
                 reason = "Required model weights are already available"
-            elif existing is not None:
-                eligible = False
-                reason = "A cache for this model already exists on the target"
-            elif not node.get("online"):
-                eligible = False
-                reason = "Node is offline"
-            elif active is not None:
-                eligible = False
-                reason = f"Transfer already {active['status']}"
-            elif conflicting is not None:
-                eligible = False
-                reason = conflict_reason
-            elif free_bytes is None:
-                eligible = False
-                reason = "Free cache capacity is unavailable"
-            elif required_free is not None and free_bytes < required_free:
-                eligible = False
-                reason = "Not enough free cache space"
-            download_eligible = True
-            download_reason = None
-            if not self.virtual_nas_enabled():
-                download_eligible = False
-                download_reason = "Virtual NAS is disabled"
-            elif has_required_weights:
-                download_eligible = False
-                download_reason = "Required model weights are already available"
-            elif download_error:
-                download_eligible = False
-                download_reason = download_error
-            elif node_download_required_free is None:
-                download_eligible = False
-                download_reason = "Hugging Face download size is unavailable"
-            elif not node.get("online"):
-                download_eligible = False
-                download_reason = "Node is offline"
-            elif active is not None:
-                download_eligible = False
-                download_reason = f"Model preparation already {active['status']}"
-            elif conflicting is not None:
-                download_eligible = False
-                download_reason = conflict_reason
-            elif not node.get("virtual_nas_download_capable"):
-                download_eligible = False
-                download_reason = "Node must be updated before downloading from Hugging Face"
-            elif free_bytes is None:
-                download_eligible = False
-                download_reason = "Free cache capacity is unavailable"
-            elif free_bytes < node_download_required_free:
-                download_eligible = False
-                download_reason = "Not enough free cache space for the Hugging Face download"
-
-            transfer_after_download_eligible = True
-            transfer_after_download_reason = None
-            if has_required_weights:
-                transfer_after_download_eligible = False
-                transfer_after_download_reason = "Required model weights are already available"
-            elif download_error or transfer_after_download_required_free is None:
-                transfer_after_download_eligible = False
-                transfer_after_download_reason = download_error or "Hugging Face download size is unavailable"
-            elif existing is not None:
-                transfer_after_download_eligible = False
-                transfer_after_download_reason = "A cache for this model already exists on the target"
-            elif not node.get("online"):
-                transfer_after_download_eligible = False
-                transfer_after_download_reason = "Node is offline"
-            elif active is not None:
-                transfer_after_download_eligible = False
-                transfer_after_download_reason = f"Model preparation already {active['status']}"
-            elif conflicting is not None:
-                transfer_after_download_eligible = False
-                transfer_after_download_reason = conflict_reason
-            elif free_bytes is None:
-                transfer_after_download_eligible = False
-                transfer_after_download_reason = "Free cache capacity is unavailable"
-            elif free_bytes < transfer_after_download_required_free:
-                transfer_after_download_eligible = False
-                transfer_after_download_reason = "Not enough free cache space for Virtual NAS staging"
             targets.append({
                 "node_id": node_id,
                 "node_name": node.get("name"),
+                "drive_id": selected_drive["id"],
+                "drive_label": selected_drive["label"],
+                "recommended_drive_id": selected_drive["id"],
+                "drives": drive_options,
                 "eligible": eligible,
                 "reason": reason,
                 "free_bytes": free_bytes,
@@ -3929,10 +4328,13 @@ class Manager:
                 "has_preparation_conflict": conflicting is not None,
                 "preparation_conflict_reason": conflict_reason,
                 "has_required_weights": has_required_weights,
-                "has_model_cache": existing is not None,
-                "has_partial_model_cache": bool(existing and (
-                    existing.get("partial") or existing.get("has_partial_download")
-                )),
+                "has_model_cache": selected_drive["has_model_cache"],
+                "has_partial_model_cache": bool(
+                    selected_drive["has_partial_model_cache"]
+                    or (existing_any and (
+                        existing_any.get("partial") or existing_any.get("has_partial_download")
+                    ))
+                ),
                 "download_eligible": download_eligible,
                 "download_reason": download_reason,
                 "download_required_free_bytes": node_download_required_free,
@@ -3961,6 +4363,7 @@ class Manager:
         resolved_download: dict | None = None,
         download_node_id: str | None = None,
         files: list[str] | None = None,
+        target_drive_ids: dict[str, str] | None = None,
     ) -> dict:
         """Plan one selected-set preparation without mutating cluster state."""
         selected_ids = list(dict.fromkeys(str(value).strip() for value in node_ids if str(value).strip()))
@@ -3975,6 +4378,7 @@ class Manager:
             )
         preflight = await self.virtual_nas_transfer_preflight(
             model_id, revision, resolved_download, files=files,
+            target_drive_ids=target_drive_ids,
         )
         options = {item["node_id"]: item for item in preflight["targets"]}
         unknown = [node_id for node_id in selected_ids if node_id not in options]
@@ -4227,6 +4631,7 @@ class Manager:
     async def queue_recipe_model_preparation(
         self, model_id: str, revision: str | None, node_ids: list[str],
         download_node_id: str | None = None,
+        target_drive_ids: dict[str, str] | None = None,
     ) -> dict:
         """Revalidate and persist the selected-set preparation atomically."""
         normalized_nodes = [str(value).strip() for value in node_ids]
@@ -4285,11 +4690,21 @@ class Manager:
             plan = await self.recipe_model_preparation_preflight(
                 model_id, normalized_revision, normalized_nodes, resolution,
                 download_node_id=requested_seed,
+                target_drive_ids=target_drive_ids,
             )
             if not plan.get("eligible"):
                 raise RuntimeError(str(plan.get("reason") or "selected nodes are not eligible"))
             if plan["action"] == "ready":
                 return {"workflow_id": None, "job_ids": [], "jobs": [], "plan": plan}
+            resolved_drive_map = {
+                item["node_id"]: validate_drive_id(item.get("drive_id"))
+                for item in plan.get("targets") or []
+                if item.get("node_id") in normalized_nodes
+            }
+            if target_drive_ids:
+                for node_key, drive_val in target_drive_ids.items():
+                    if node_key in normalized_nodes and drive_val:
+                        resolved_drive_map[node_key] = validate_drive_id(drive_val)
             workflow_id = uuid.uuid4().hex
             if plan["action"] == "transfer":
                 result = await self.queue_virtual_nas_transfer(
@@ -4297,6 +4712,8 @@ class Manager:
                     plan["transfer_target_node_ids"], plan["resolved_revision"],
                     workflow_id, plan["node_ids"],
                     plan["revision"],
+                    source_drive_id=plan["source"].get("drive_id"),
+                    target_drive_ids=resolved_drive_map,
                 )
             else:
                 result = await self.virtual_nas.queue_download_and_transfer(
@@ -4307,7 +4724,9 @@ class Manager:
                         plan.get("download_node_ids") or []
                     )[1:],
                     source_node_id=(plan.get("source") or {}).get("node_id"),
+                    source_drive_id=(plan.get("source") or {}).get("drive_id"),
                     requested_revision=plan["revision"],
+                    target_drive_ids=resolved_drive_map,
                 )
                 result["jobs"] = [
                     self._public_virtual_nas_job(job) for job in result["jobs"]
@@ -4348,18 +4767,49 @@ class Manager:
                 bytes_per_second = None
         except (TypeError, ValueError):
             bytes_per_second = None
+        def drive_label(node_id: str, drive_id: str) -> str:
+            if node_id == "huggingface":
+                return ""
+            if node_id == LOCAL_NODE_ID:
+                for drive in self.configured_storage_drives():
+                    if drive.id == drive_id:
+                        return drive.label
+            cached = getattr(self, "_virtual_nas_nodes_cache", None)
+            if cached:
+                for node in cached[2]:
+                    if str(node.get("id")) == node_id:
+                        for drive in node.get("drives") or []:
+                            if validate_drive_id(drive.get("id")) == drive_id:
+                                return str(drive.get("label") or drive_id)
+            return DEFAULT_DRIVE_LABEL if drive_id == DEFAULT_DRIVE_ID else drive_id
+
+        source_drive = validate_drive_id(job.get("source_drive_id"))
+        target_drive = validate_drive_id(job.get("target_drive_id"))
+        transfer_mode = "move" if job.get("transfer_mode") == "move" else "copy"
         return {
             **job,
             "source_node_name": node_name(job["source_node_id"]),
             "target_node_name": node_name(job["target_node_id"]),
+            "source_drive_id": source_drive,
+            "source_drive_label": drive_label(job["source_node_id"], source_drive),
+            "target_drive_id": target_drive,
+            "target_drive_label": drive_label(job["target_node_id"], target_drive),
+            "transfer_mode": transfer_mode,
+            "is_local_transfer": bool(
+                job.get("kind") != "download"
+                and job.get("source_node_id") == job.get("target_node_id")
+            ),
             "progress": progress,
             "bytes_per_second": bytes_per_second,
             "finished_at": job.get("completed_at"),
         }
 
-    async def delete_virtual_nas_model(self, node_id: str, model_id: str) -> dict:
+    async def delete_virtual_nas_model(
+        self, node_id: str, model_id: str, *, drive_id: str | None = None,
+    ) -> dict:
         model_id = validate_storage_model_id(model_id)
         node_id = str(node_id or "")
+        target_drive = validate_drive_id(drive_id) if drive_id is not None else None
         if self.virtual_nas.model_in_transfer(model_id, node_id):
             raise RuntimeError("model is in use by a virtual NAS transfer")
         if node_id != LOCAL_NODE_ID:
@@ -4369,23 +4819,50 @@ class Manager:
             status = await self.node_registry.probe(node, force=True)
             if not status.get("online"):
                 raise RuntimeError(f"node '{node.get('name', node_id)}' is offline")
+            delete_path = f"/api/agent/virtual-nas/models/{quote(model_id, safe='')}"
+            if target_drive is not None and target_drive != DEFAULT_DRIVE_ID:
+                if VIRTUAL_NAS_MULTI_DRIVE_CAPABILITY not in (status.get("capabilities") or []):
+                    raise RuntimeError(
+                        f"node '{node.get('name', node_id)}' must be updated before "
+                        "deleting models from a secondary drive"
+                    )
+                delete_path = f"{delete_path}?{urlencode({'drive_id': target_drive})}"
             result = await self.node_registry.request(
                 node_id, "DELETE",
-                f"/api/agent/virtual-nas/models/{quote(model_id, safe='')}",
+                delete_path,
                 timeout=600,
             )
             self._invalidate_virtual_nas_nodes()
-            return {**(result or {}), "node_id": node_id, "model_id": model_id}
-        if await self._local_model_uses_cache(model_id):
+            return {
+                **(result or {}),
+                "node_id": node_id,
+                "model_id": model_id,
+                **({"drive_id": target_drive} if target_drive is not None else {}),
+            }
+        if await self._local_model_uses_cache(model_id, drive_id=target_drive):
             raise RuntimeError("model is in use by a local deployment")
+        delete_kwargs = (
+            {"drive_id": target_drive} if target_drive is not None else {}
+        )
         result = {
-            **self.virtual_nas.delete_model(model_id),
+            **self.virtual_nas.delete_model(model_id, **delete_kwargs),
             "node_id": LOCAL_NODE_ID,
         }
         self._invalidate_virtual_nas_nodes()
         return result
 
-    async def _local_model_uses_cache(self, model_id: str) -> bool:
+    async def _local_model_uses_cache(
+        self, model_id: str, *, drive_id: str | None = None,
+    ) -> bool:
+        target_drive_norm: str | None = None
+        if drive_id is not None:
+            try:
+                drive = find_drive(self.configured_storage_drives(), drive_id)
+                target_drive_norm = os.path.normcase(
+                    os.path.normpath(str(drive.path.expanduser().resolve()))
+                )
+            except LookupError:
+                target_drive_norm = None
         active_container_states = {"created", "restarting", "running", "paused"}
         try:
             for container in await self.list_containers():
@@ -4394,6 +4871,17 @@ class Manager:
                 ids = set(self._container_model_ids(container))
                 ids.add(str(container.get("model") or ""))
                 if model_id in ids:
+                    if target_drive_norm is not None:
+                        # If the running container explicitly binds a DIFFERENT
+                        # drive's cache root, deleting this unused copy is safe.
+                        mounts = container.get("mounts") or []
+                        if mounts:
+                            mount_sources = {
+                                os.path.normcase(os.path.normpath(str(m.get("Source") or m.get("source") or "")))
+                                for m in mounts if isinstance(m, dict)
+                            }
+                            if mount_sources and target_drive_norm not in mount_sources:
+                                continue
                     return True
         except Exception:
             # A Docker outage is not evidence that a model is unused. Fail
@@ -4408,6 +4896,16 @@ class Manager:
                 continue
             members = deployment.get("members") or []
             if not members or any(member.get("node_id") == LOCAL_NODE_ID for member in members):
+                if target_drive_norm is not None:
+                    # Allow deleting a secondary copy when another drive holds
+                    # the model and is the active drive selected at launch.
+                    active_cache = os.path.normcase(
+                        os.path.normpath(str(
+                            Path(self._resolve_hf_cache_for_model(model_id)).expanduser().resolve()
+                        ))
+                    )
+                    if active_cache != target_drive_norm:
+                        continue
                 return True
         return False
 
@@ -13170,16 +13668,25 @@ class Manager:
             return False
 
         cache_target = self._image_hf_cache_target(image).rstrip("/") or "/"
+        managed_cache_sources: set[str] = set()
+        for drive in self.configured_storage_drives():
+            try:
+                managed_cache_sources.add(
+                    os.path.normcase(os.path.normpath(str(
+                        drive.path.expanduser().resolve()
+                    )))
+                )
+            except OSError:
+                pass
         configured_cache = str(
             (getattr(self, "settings", {}) or {}).get("hf_cache") or ""
         ).strip()
-        managed_cache_source = (
-            os.path.normcase(os.path.normpath(str(
-                Path(configured_cache).expanduser().resolve()
-            )))
-            if configured_cache
-            else None
-        )
+        if configured_cache:
+            managed_cache_sources.add(
+                os.path.normcase(os.path.normpath(str(
+                    Path(configured_cache).expanduser().resolve()
+                )))
+            )
         local_model = self._resolve_local_path(model)
         if local_model:
             # _build_volumes() binds the repo root for HF snapshot layout;
@@ -13191,9 +13698,9 @@ class Manager:
             destination = destination.rstrip("/") or "/"
             if destination == cache_target:
                 return bool(
-                    managed_cache_source
+                    managed_cache_sources
                     and os.path.normcase(os.path.normpath(source))
-                    == managed_cache_source
+                    in managed_cache_sources
                 )
             source = source.rstrip("/\\")
             return bool(
@@ -13245,6 +13752,58 @@ class Manager:
             if not _matches_managed_bind(source, destination):
                 return False
         return True
+
+    def _resolve_hf_cache_for_model(
+        self,
+        model: str | None = None,
+        *,
+        artifact: str | None = None,
+        drive_id: str | None = None,
+    ) -> str:
+        """Select which configured drive's HF cache root should be mounted.
+
+        If ``drive_id`` is explicitly requested, use that drive. Otherwise scan
+        configured drives (primary first, then secondary drives) and return the
+        drive that already holds the requested artifact or complete Hugging
+        Face repository snapshot. Falls back to the primary ``hf_cache``.
+        """
+        default_cache = str(self.settings.get("hf_cache") or DEFAULT_HF_CACHE)
+        drives = self.configured_storage_drives()
+        if drive_id is not None:
+            return str(find_drive(drives, drive_id).path)
+        if len(drives) <= 1:
+            return default_cache
+
+        if artifact:
+            rel = str(artifact).strip().replace("\\", "/")
+            if rel and not rel.startswith("/") and ".." not in rel.split("/"):
+                for drive in drives:
+                    hub = drive.hub_path
+                    if (hub / rel).is_file():
+                        return str(drive.path)
+
+        if model:
+            try:
+                validated = validate_model_id(model)
+            except ValueError:
+                validated = ""
+            if validated:
+                owner, repo = validated.split("/", 1)
+                cache_name = f"models--{owner}--{repo}"
+                # Prefer a complete repository on any drive (primary first),
+                # then fall back to any drive that holds a partial cache.
+                partial_match: str | None = None
+                for drive in drives:
+                    candidate = drive.hub_path / cache_name
+                    if not candidate.is_dir() or candidate.is_symlink():
+                        continue
+                    if _is_complete_repository(candidate):
+                        return str(drive.path)
+                    if partial_match is None:
+                        partial_match = str(drive.path)
+                if partial_match is not None:
+                    return partial_match
+        return default_cache
 
     def _build_volumes(
         self,
@@ -13513,7 +14072,12 @@ class Manager:
                         # The parsed user settings remain valid even when a
                         # read-only disk prevents persisting this migration.
                         pass
-                return {**DEFAULT_SETTINGS, **data}
+                merged = {**DEFAULT_SETTINGS, **data}
+                merged["storage_drives"] = normalize_storage_drives(
+                    merged.get("storage_drives"),
+                    str(merged.get("hf_cache") or DEFAULT_HF_CACHE),
+                )
+                return merged
             except Exception:
                 pass
         return dict(DEFAULT_SETTINGS)
@@ -19432,8 +19996,6 @@ class Manager:
             )
         if not relative.casefold().endswith(".gguf"):
             raise ValueError("llama.cpp cluster deployments require a .gguf artifact")
-        hub = Path(self.settings["hf_cache"]).expanduser() / "hub"
-        first_path = hub / relative
         shard = _LLAMA_GGUF_SHARD_PATTERN.match(Path(relative).name)
         if shard:
             count = int(shard.group("count"))
@@ -19447,15 +20009,25 @@ class Manager:
                 )
         else:
             siblings = [relative]
-        missing = [
-            candidate for candidate in siblings
-            if not (hub / candidate).is_file()
-        ]
-        if missing:
+        hub: Path | None = None
+        first_missing: str | None = None
+        for drive in self.configured_storage_drives():
+            candidate_hub = drive.hub_path.expanduser()
+            missing = [
+                candidate for candidate in siblings
+                if not (candidate_hub / candidate).is_file()
+            ]
+            if not missing:
+                hub = candidate_hub
+                break
+            if first_missing is None:
+                first_missing = missing[0]
+        if hub is None:
             raise ValueError(
                 "llama.cpp model artifact is not cached on this node "
-                f"({missing[0]}); prepare the model weights first"
+                f"({first_missing or siblings[0]}); prepare the model weights first"
             )
+        first_path = hub / relative
         resolved = first_path.resolve(strict=True)
         try:
             resolved.relative_to(hub.resolve(strict=True))
@@ -19492,13 +20064,18 @@ class Manager:
                 f"NInfer artifact does not belong to {model}; prepare the "
                 "selected repository and launch again"
             )
-        hub = Path(self.settings["hf_cache"]).expanduser() / "hub"
-        artifact_path = hub / relative
-        if not artifact_path.is_file():
+        hub: Path | None = None
+        for drive in self.configured_storage_drives():
+            candidate_hub = drive.hub_path.expanduser()
+            if (candidate_hub / relative).is_file():
+                hub = candidate_hub
+                break
+        if hub is None:
             raise ValueError(
                 "NInfer model artifact is not cached on this node "
                 f"({relative}); prepare the model weights first"
             )
+        artifact_path = hub / relative
         resolved = artifact_path.resolve(strict=True)
         try:
             resolved.relative_to(hub.resolve(strict=True))
@@ -19589,7 +20166,11 @@ class Manager:
                 "command": command,
                 "name": name,
                 "detach": True,
-                "volumes": self._build_volumes("", self.settings["hf_cache"], image),
+                "volumes": self._build_volumes(
+                    "",
+                    self._resolve_hf_cache_for_model(model, artifact=llama_artifact),
+                    image,
+                ),
                 "ipc_mode": "host",
                 "shm_size": shm_size or self.settings["shm_size"],
                 "device_requests": [
@@ -19701,7 +20282,9 @@ class Manager:
                 # the image mounts at its declared HF_HOME target. Passing
                 # ``model`` also mounts a controller-local checkpoint directory,
                 # which the loader would otherwise not find inside the container.
-                "volumes": self._build_volumes(model, self.settings["hf_cache"], image),
+                "volumes": self._build_volumes(
+                    model, self._resolve_hf_cache_for_model(model), image,
+                ),
                 "ipc_mode": "host",
                 "shm_size": shm_size or self.settings["shm_size"],
                 "labels": labels,
@@ -19866,7 +20449,9 @@ class Manager:
                 "detach": True,
                 # TensorFold resolves the checkpoint through the Hugging Face
                 # cache, which the image mounts at its declared HF_HOME target.
-                "volumes": self._build_volumes(model, self.settings["hf_cache"], image),
+                "volumes": self._build_volumes(
+                    model, self._resolve_hf_cache_for_model(model), image,
+                ),
                 "ipc_mode": "host",
                 "shm_size": shm_size or self.settings["shm_size"],
                 "labels": labels,
@@ -20059,7 +20644,11 @@ class Manager:
                 "detach": True,
                 # The artifact resolves through the Hugging Face cache, which
                 # the image mounts at its declared HF_HOME target.
-                "volumes": self._build_volumes(model, self.settings["hf_cache"], image),
+                "volumes": self._build_volumes(
+                    model,
+                    self._resolve_hf_cache_for_model(model, artifact=ninfer_artifact),
+                    image,
+                ),
                 "ipc_mode": "host",
                 "shm_size": shm_size or self.settings["shm_size"],
                 "labels": labels,
@@ -20573,7 +21162,9 @@ class Manager:
             # member recomputes the same key from the stable record id, so
             # the prepared volume it preserved is the one it reuses.
             labels[STRATA_VOLUME_KEY_LABEL] = deployment_key
-            volumes = self._build_volumes(model, self.settings["hf_cache"], image)
+            volumes = self._build_volumes(
+                model, self._resolve_hf_cache_for_model(model), image,
+            )
             # The entrypoint prepares the model pack, MTP layer, and install
             # config under /data, and a restart skips that setup when the
             # files are still there, so the volume must outlive the
@@ -20725,7 +21316,9 @@ class Manager:
             runtime_file_volumes(
                 runtime_file_mounts,
                 self._build_volumes(
-                    model, self.settings["hf_cache"], image or self.settings.get("vllm_image"),
+                    model,
+                    self._resolve_hf_cache_for_model(model),
+                    image or self.settings.get("vllm_image"),
                 ),
             )
         managed_shm_size = (
@@ -20872,7 +21465,7 @@ class Manager:
                     "name": name,
                     "detach": True,
                     "volumes": self._build_volumes(
-                        model, self.settings["hf_cache"], image
+                        model, self._resolve_hf_cache_for_model(model), image,
                     ),
                     "ipc_mode": "host",
                     "shm_size": managed_shm_size,
@@ -21037,7 +21630,7 @@ class Manager:
                     "name": name,
                     "detach": True,
                     "volumes": self._build_volumes(
-                        model, self.settings["hf_cache"], image
+                        model, self._resolve_hf_cache_for_model(model), image,
                     ),
                     "ipc_mode": "host",
                     "shm_size": managed_shm_size,
@@ -22790,16 +23383,23 @@ class Manager:
         return quant or None
 
     def _scan_gguf_models(self) -> list[dict]:
-        """Scan the HF hub cache for GGUF repos. Sync; call via to_thread."""
-        root = self._gguf_cache_root()
+        """Scan all configured HF hub caches for GGUF repos. Sync; call via to_thread."""
         models = []
-        if not root.is_dir():
-            return models
-        for repo_dir in sorted(root.glob("models--*--*")):
+        seen_repos: set[str] = set()
+        repo_dirs = [
+            repo_dir
+            for drive in self.configured_storage_drives()
+            if drive.hub_path.expanduser().is_dir()
+            for repo_dir in sorted(drive.hub_path.expanduser().glob("models--*--*"))
+        ]
+        for repo_dir in repo_dirs:
             parts = repo_dir.name[len("models--"):].split("--", 1)
             if len(parts) != 2:
                 continue
             repo_id = f"{parts[0]}/{parts[1]}"
+            if repo_id in seen_repos:
+                continue
+            seen_repos.add(repo_id)
             snaps = sorted((repo_dir / "snapshots").glob("*")) if (repo_dir / "snapshots").is_dir() else []
             if not snaps:
                 continue

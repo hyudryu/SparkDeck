@@ -463,6 +463,213 @@ class LaunchResolutionAndApiTests(unittest.IsolatedAsyncioTestCase):
                 server.manager.agent_health()["capabilities"],
             )
 
+    async def test_cancel_committed_remote_move_preserves_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            nas, hub1, hub2 = VirtualNASMultiDriveTests._make_nas(self, Path(tmp))
+            _create_complete_model(hub1, "org/model", payload=b"move-keep")
+
+            result = await nas.copy_model_between_drives(
+                "org/model", DEFAULT_DRIVE_ID, "nvme2",
+                mode="move", transfer_id="tx-move-1",
+            )
+            self.assertTrue(result["ok"])
+            self.assertFalse((hub1 / "models--org--model").exists())
+            self.assertTrue((hub2 / "models--org--model").is_dir())
+
+            # A racing cancellation after the move committed source cleanup
+            # must preserve the verified target and report completed/committed.
+            cancel_resp = await nas.cancel_local_transfer("tx-move-1")
+            self.assertEqual(cancel_resp["status"], "completed")
+            self.assertTrue(cancel_resp["committed"])
+            self.assertFalse(cancel_resp["rollback_confirmed"])
+            self.assertTrue((hub2 / "models--org--model").is_dir())
+
+    async def test_move_rejects_model_in_use_by_active_deployment(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            nas, hub1, hub2 = VirtualNASMultiDriveTests._make_nas(self, Path(tmp))
+            _create_complete_model(hub1, "org/model", payload=b"in-use-weights")
+            nas._model_in_use_checker = AsyncMock(return_value=True)
+
+            with self.assertRaisesRegex(RuntimeError, "in use"):
+                await nas.copy_model_between_drives(
+                    "org/model", DEFAULT_DRIVE_ID, "nvme2", mode="move",
+                )
+            # Source remains intact and target was not created.
+            self.assertTrue((hub1 / "models--org--model").is_dir())
+            self.assertFalse((hub2 / "models--org--model").exists())
+            # Copy mode is still permitted while a deployment uses the source.
+            copy_result = await nas.copy_model_between_drives(
+                "org/model", DEFAULT_DRIVE_ID, "nvme2", mode="copy",
+            )
+            self.assertTrue(copy_result["ok"])
+            self.assertTrue((hub1 / "models--org--model").is_dir())
+            self.assertTrue((hub2 / "models--org--model").is_dir())
+
+    def test_resolve_hf_cache_requires_complete_gguf_shard_set(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            d1 = base / "primary"
+            d2 = base / "nvme2"
+            d1.mkdir()
+            d2.mkdir()
+            rev = "a" * 40
+            # Primary drive has only shard 1 of 2; secondary has both shards.
+            s1 = d1 / "hub" / "models--org--sharded" / "snapshots" / rev
+            s1.mkdir(parents=True)
+            (s1 / "model-Q4_K_M-00001-of-00002.gguf").write_bytes(b"s1-only")
+
+            s2 = d2 / "hub" / "models--org--sharded" / "snapshots" / rev
+            s2.mkdir(parents=True)
+            (s2 / "model-Q4_K_M-00001-of-00002.gguf").write_bytes(b"s1")
+            (s2 / "model-Q4_K_M-00002-of-00002.gguf").write_bytes(b"s2")
+
+            mgr = manager_module.Manager.__new__(manager_module.Manager)
+            mgr.settings = {
+                "hf_cache": str(d1),
+                "storage_drives": [{"id": "nvme2", "label": "NVMe 2", "path": str(d2)}],
+            }
+            artifact = f"models--org--sharded/snapshots/{rev}/model-Q4_K_M-00001-of-00002.gguf"
+            resolved_cache = mgr._resolve_hf_cache_for_model("org/sharded", artifact=artifact)
+            self.assertEqual(Path(resolved_cache).resolve(), d2.resolve())
+            model_path, siblings = mgr._resolve_llama_artifact("org/sharded", artifact)
+            self.assertEqual(len(siblings), 2)
+            self.assertIn("00001-of-00002.gguf", model_path)
+
+    async def test_preflight_scopes_active_preparation_to_target_drive(self):
+        mgr = manager_module.Manager.__new__(manager_module.Manager)
+        mgr.settings = {"virtual_nas_enabled": True}
+        mgr.virtual_nas = AsyncMock()
+        mgr.virtual_nas.resolve_download_revision = AsyncMock(return_value={
+            "requested_revision": "main",
+            "resolved_revision": RESOLVED_REV,
+            "size_bytes": 1000,
+        })
+        mgr.virtual_nas_transfers = lambda: {
+            "items": [{
+                "id": "active-on-default",
+                "kind": "download",
+                "model_id": "org/model",
+                "source_node_id": "huggingface",
+                "target_node_id": "local",
+                "target_drive_id": DEFAULT_DRIVE_ID,
+                "revision": RESOLVED_REV,
+                "requested_revision": "main",
+                "status": "running",
+            }],
+        }
+        mgr.model_cache_inventory = AsyncMock(return_value=[{
+            "id": "local",
+            "name": "Controller",
+            "online": True,
+            "virtual_nas_download_capable": True,
+            "multi_drive_capable": True,
+            "cache_free_size": 10**10,
+            "free_size": 10**10,
+            "total_size": 10**11,
+            "models": [],
+            "drives": [
+                {
+                    "id": DEFAULT_DRIVE_ID, "label": "Primary", "is_primary": True,
+                    "free_size": 10**10, "total_size": 10**11, "models": [],
+                },
+                {
+                    "id": "nvme2", "label": "NVMe 2", "is_primary": False,
+                    "free_size": 10**10, "total_size": 10**11, "models": [],
+                },
+            ],
+        }])
+
+        preflight = await mgr.virtual_nas_transfer_preflight(
+            "org/model", "main", target_drive_ids={"local": "nvme2"},
+        )
+        target = preflight["targets"][0]
+        drives_by_id = {d["id"]: d for d in target["drives"]}
+        self.assertFalse(drives_by_id[DEFAULT_DRIVE_ID]["download_eligible"])
+        self.assertEqual(drives_by_id[DEFAULT_DRIVE_ID]["active_job_id"], "active-on-default")
+        self.assertTrue(drives_by_id["nvme2"]["download_eligible"])
+        self.assertIsNone(drives_by_id["nvme2"]["active_job_id"])
+        self.assertTrue(target["download_eligible"])
+        self.assertEqual(target["drive_id"], "nvme2")
+
+    async def test_multi_node_gguf_preparation_threads_target_drive_ids(self):
+        transport = httpx.ASGITransport(app=server.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            plan = {
+                "eligible": True,
+                "action": "download",
+                "model_id": "org/gguf",
+                "revision": "main",
+                "resolved_revision": RESOLVED_REV,
+                "download": {"size_bytes": 1000},
+                "targets": [
+                    {"node_id": "local", "drive_id": "nvme2"},
+                    {"node_id": "worker-1", "drive_id": "data"},
+                ],
+            }
+            captured_coros = []
+
+            def fake_spawn(coro):
+                captured_coros.append(coro)
+                coro.close()
+
+            dist_mock = AsyncMock(return_value={"status": "complete"})
+            with (
+                patch.object(server.manager, "virtual_nas_enabled", return_value=True),
+                patch.object(
+                    server.manager, "selected_cluster_nodes",
+                    AsyncMock(return_value=[{"id": "local"}, {"id": "worker-1"}]),
+                ),
+                patch.object(
+                    server.sparkdeck, "public_gguf_pull_files",
+                    return_value=["model-Q4_K_M.gguf"],
+                ),
+                patch.object(
+                    server.manager, "recipe_model_preparation_preflight",
+                    AsyncMock(return_value=plan),
+                ),
+                patch.object(server.sparkdeck, "distribute_gguf_pull", dist_mock),
+                patch.object(server, "_spawn_artifact_pull", side_effect=fake_spawn),
+            ):
+                resp = await client.post(
+                    "/api/v1/storage/preparations",
+                    json={
+                        "model_id": "org/gguf",
+                        "revision": "main",
+                        "node_ids": ["local", "worker-1"],
+                        "download_node_id": "local",
+                        "artifact": "model-Q4_K_M.gguf",
+                        "target_drive_ids": {"local": "nvme2", "worker-1": "data"},
+                    },
+                )
+                self.assertEqual(resp.status_code, 202)
+                dist_mock.assert_called_once_with(
+                    "org/gguf", "model-Q4_K_M.gguf", "main",
+                    ["local", "worker-1"], "local",
+                    target_drive_ids={"local": "nvme2", "worker-1": "data"},
+                )
+
+    def test_scan_gguf_models_scans_secondary_drive_past_stale_primary_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            d1 = base / "primary"
+            d2 = base / "nvme2"
+            # Primary has a stale empty repo dir without snapshots.
+            (d1 / "hub" / "models--org--demo-gguf").mkdir(parents=True)
+            # Secondary has a usable GGUF snapshot.
+            snap = d2 / "hub" / "models--org--demo-gguf" / "snapshots" / RESOLVED_REV
+            snap.mkdir(parents=True)
+            (snap / "demo-Q4_K_M.gguf").write_bytes(b"gguf-bytes")
+
+            mgr = manager_module.Manager.__new__(manager_module.Manager)
+            mgr.settings = {
+                "hf_cache": str(d1),
+                "storage_drives": [{"id": "nvme2", "label": "NVMe 2", "path": str(d2)}],
+            }
+            found = mgr._scan_gguf_models()
+            self.assertEqual(len(found), 1)
+            self.assertEqual(found[0]["id"], "org/demo-gguf")
+            self.assertEqual(found[0]["variants"][0]["quant"], "Q4_K_M")
+
 
 if __name__ == "__main__":
     unittest.main()

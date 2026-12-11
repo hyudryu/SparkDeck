@@ -739,10 +739,12 @@ class VirtualNAS:
         internet_transfer_lock: asyncio.Lock | None = None,
         dispatched_download_lock: asyncio.Lock | None = None,
         drives_provider: Callable[[], list[StorageDriveConfig]] | None = None,
+        model_in_use_checker: Callable[[str, str], Awaitable[bool]] | None = None,
     ):
         self.data_dir = Path(data_dir)
         self._hub_path_provider = hub_path_provider
         self._drives_provider = drives_provider
+        self._model_in_use_checker = model_in_use_checker
         self.node_registry = node_registry
         self._enabled_provider = enabled_provider
         self._token_provider = token_provider or (lambda: "")
@@ -3352,6 +3354,12 @@ class VirtualNAS:
                 f"({free_bytes or 0} bytes available; {required_free} bytes required)"
             )
 
+        if transfer_mode == "move" and self._model_in_use_checker is not None:
+            if await self._model_in_use_checker(model_id, source_drive):
+                raise RuntimeError(
+                    "model is in use by a local deployment and cannot be moved"
+                )
+
         record: dict[str, Any] | None = None
         if transfer_id:
             record = {
@@ -3367,6 +3375,8 @@ class VirtualNAS:
                 "target_drive_id": target_drive,
                 "transfer_mode": transfer_mode,
                 "destination_identity": None,
+                "source_cleanup_started": False,
+                "committed": False,
             }
             cancel = record["cancel"]
             self._local_transfers[transfer_id] = record
@@ -3521,6 +3531,31 @@ class VirtualNAS:
                 )
 
             if transfer_mode == "move":
+                # Check cancellation and active-deployment guard before
+                # removing the source cache; once source cleanup starts, the
+                # move is committed and the verified target must be preserved.
+                if cancel is not None and cancel.is_set():
+                    if record is not None:
+                        await self._rollback_peer_import_destination(record)
+                    elif destination_identity:
+                        await self._await_uncancelable(
+                            asyncio.to_thread(shutil.rmtree, target_repo, True),
+                        )
+                    raise TransferCanceled()
+                if self._model_in_use_checker is not None:
+                    if await self._model_in_use_checker(model_id, source_drive):
+                        if record is not None:
+                            await self._rollback_peer_import_destination(record)
+                        elif destination_identity:
+                            await self._await_uncancelable(
+                                asyncio.to_thread(shutil.rmtree, target_repo, True),
+                            )
+                        raise RuntimeError(
+                            "model is in use by a local deployment and cannot be moved"
+                        )
+                if record is not None:
+                    record["source_cleanup_started"] = True
+                    record["committed"] = True
                 set_phase("cleaning_source")
                 await self._await_uncancelable(
                     asyncio.to_thread(
@@ -3530,6 +3565,7 @@ class VirtualNAS:
 
             if record is not None:
                 record["status"] = "completed"
+                record["committed"] = True
                 record["bytes_transferred"] = max(bytes_copied, model_size)
                 set_phase("completed")
             return {
@@ -3585,6 +3621,19 @@ class VirtualNAS:
             await asyncio.wait_for(record["done"].wait(), timeout=30)
         except TimeoutError as exc:
             raise RuntimeError("local drive transfer has not confirmed cancellation") from exc
+        # Once a Move has entered source cleanup (or completed), the source
+        # copy is already being/has been removed; never roll back the verified
+        # target or both copies would be lost.
+        if (
+            record.get("transfer_mode") == "move"
+            and (record.get("committed") or record.get("source_cleanup_started"))
+        ):
+            return {
+                "status": "completed",
+                "committed": True,
+                "rollback_confirmed": False,
+                "bytes_transferred": record.get("bytes_transferred", 0),
+            }
         if record.get("destination_identity") is not None:
             await self._rollback_peer_import_destination(record)
         record["status"] = "canceled"
@@ -3932,6 +3981,9 @@ class VirtualNAS:
         self, model_id: str, revision: str, filenames: list[str],
         source_node_id: str, target_node_id: str,
         requested_revision: str | None = None,
+        *,
+        source_drive_id: str | None = None,
+        target_drive_id: str | None = None,
     ) -> dict[str, Any]:
         """Stream one file-scoped snapshot subset between two cluster nodes.
 
@@ -3942,17 +3994,22 @@ class VirtualNAS:
         model_id = validate_model_id(model_id)
         revision = validate_revision(revision)
         requested_revision = validate_revision(requested_revision or revision)
+        source_drive = validate_drive_id(source_drive_id)
+        target_drive = validate_drive_id(target_drive_id)
         selected = list(dict.fromkeys(
             _validate_repo_relative_file(filename) for filename in filenames
         ))
         if not selected:
             raise ValueError("at least one repository file must be selected")
-        if source_node_id == target_node_id:
+        if source_node_id == target_node_id and source_drive == target_drive:
             return {"ok": True, "model_id": model_id, "bytes_transferred": 0}
         expected = await self._model_files_transfer_bytes(
             model_id, revision, selected, source_node_id,
+            drive_id=(source_drive if source_drive != DEFAULT_DRIVE_ID else None),
         )
-        target_storage = await self._node_storage(target_node_id)
+        target_storage = self._select_drive_storage(
+            await self._node_storage(target_node_id), target_drive,
+        )
         free_bytes = _optional_nonnegative_int(target_storage.get("free_size"))
         if free_bytes is None:
             raise RuntimeError("target node did not report free cache capacity")
@@ -3968,15 +4025,23 @@ class VirtualNAS:
         source: AsyncIterator[bytes] | None = None
         try:
             if source_node_id == LOCAL_NODE_ID:
+                export_kwargs = (
+                    {"drive_id": source_drive}
+                    if source_drive != DEFAULT_DRIVE_ID else {}
+                )
                 source = self.export_model_files(
                     model_id, revision, selected, requested_revision,
+                    **export_kwargs,
                 )
             else:
-                query = urlencode([
+                query_params = [
                     ("revision", revision),
                     ("requested_revision", requested_revision),
                     *[("files", filename) for filename in selected],
-                ])
+                ]
+                if source_drive != DEFAULT_DRIVE_ID:
+                    query_params.append(("drive_id", source_drive))
+                query = urlencode(query_params)
                 source_response = await self.node_registry.open_stream(
                     source_node_id, "GET",
                     f"{self._model_agent_path(model_id, 'files/export')}?{query}",
@@ -3987,12 +4052,20 @@ class VirtualNAS:
                     chunk_size=FILE_STREAM_CHUNK_BYTES,
                 )
             if target_node_id == LOCAL_NODE_ID:
+                import_kwargs = (
+                    {"drive_id": target_drive}
+                    if target_drive != DEFAULT_DRIVE_ID else {}
+                )
                 return await self.import_model_files(
                     model_id, source, required_model_bytes=expected,
+                    **import_kwargs,
                 )
+            import_path = self._model_agent_path(model_id, "files/import")
+            if target_drive != DEFAULT_DRIVE_ID:
+                import_path = f"{import_path}?{urlencode({'drive_id': target_drive})}"
             target_response = await self.node_registry.open_stream(
                 target_node_id, "PUT",
-                self._model_agent_path(model_id, "files/import"),
+                import_path,
                 content=source,
                 headers={
                     "Content-Type": FILE_STREAM_CONTENT_TYPE,
@@ -4002,7 +4075,9 @@ class VirtualNAS:
             )
             await _raise_remote_status(target_response, "target")
             await target_response.aread()
-            imported_storage = await self._node_storage(target_node_id)
+            imported_storage = self._select_drive_storage(
+                await self._node_storage(target_node_id), target_drive,
+            )
             if not any(
                 item.get("model_id") == model_id
                 for item in imported_storage.get("models") or []
@@ -4052,19 +4127,30 @@ class VirtualNAS:
     async def _model_files_transfer_bytes(
         self, model_id: str, revision: str, filenames: list[str],
         source_node_id: str,
+        *,
+        drive_id: str | None = None,
     ) -> int:
         if source_node_id == LOCAL_NODE_ID:
+            est_kwargs = (
+                {"drive_id": drive_id}
+                if drive_id is not None and drive_id != DEFAULT_DRIVE_ID
+                else {}
+            )
             result = await asyncio.to_thread(
                 self.estimate_model_files_bytes, model_id, revision, filenames,
+                **est_kwargs,
             )
             return _nonnegative_int(result["size_bytes"])
+        query_params = [
+            ("revision", revision),
+            *[("files", filename) for filename in filenames],
+        ]
+        if drive_id is not None and drive_id != DEFAULT_DRIVE_ID:
+            query_params.append(("drive_id", drive_id))
         result = await self.node_registry.request(
             source_node_id, "GET",
             f"{self._model_agent_path(model_id, 'files/size')}?"
-            + urlencode([
-                ("revision", revision),
-                *[("files", filename) for filename in filenames],
-            ]),
+            + urlencode(query_params),
             timeout=60,
         )
         size = _nonnegative_int((result or {}).get("size_bytes"))
@@ -5789,7 +5875,14 @@ class VirtualNAS:
                             pass
                     result = await local_remote_operation
                     if event.is_set():
-                        raise TransferCanceled()
+                        # If a remote Move already completed (source deleted),
+                        # treat it as committed so we never roll back the only
+                        # remaining copy.
+                        if not (
+                            transfer_mode == "move"
+                            and (result or {}).get("ok") is True
+                        ):
+                            raise TransferCanceled()
                     job["bytes_transferred"] = max(
                         actual_size,
                         _nonnegative_int((result or {}).get("bytes_transferred")),
@@ -5961,9 +6054,19 @@ class VirtualNAS:
             ), None)
             if imported_model is None:
                 raise RuntimeError("target did not report the complete requested revision")
-            if event.is_set() or job["status"] == "canceled":
+            if not (same_node and transfer_mode == "move") and (
+                event.is_set() or job["status"] == "canceled"
+            ):
                 raise TransferCanceled()
             if transfer_mode == "move" and not same_node:
+                if (
+                    job["source_node_id"] == LOCAL_NODE_ID
+                    and self._model_in_use_checker is not None
+                    and await self._model_in_use_checker(job["model_id"], source_drive)
+                ):
+                    raise RuntimeError(
+                        "model is in use by a local deployment and cannot be moved"
+                    )
                 job["phase"] = "cleaning_source"
                 job["phase_started_at"] = time.time()
                 self._save()
@@ -5989,6 +6092,7 @@ class VirtualNAS:
             job["completed_at"] = time.time()
         except TransferCanceled:
             rollback_error = None
+            committed_remote_move: dict[str, Any] | None = None
             if local_remote_operation is not None:
                 try:
                     confirmation = await self.node_registry.request(
@@ -5998,7 +6102,12 @@ class VirtualNAS:
                         ),
                         timeout=60,
                     )
-                    if not (
+                    if (
+                        (confirmation or {}).get("status") == "completed"
+                        and (confirmation or {}).get("committed") is True
+                    ):
+                        committed_remote_move = confirmation
+                    elif not (
                         (confirmation or {}).get("status") == "canceled"
                         and (confirmation or {}).get("rollback_confirmed") is True
                     ):
@@ -6011,6 +6120,18 @@ class VirtualNAS:
                     if not local_remote_operation.done():
                         local_remote_operation.cancel()
                     await asyncio.gather(local_remote_operation, return_exceptions=True)
+            if committed_remote_move is not None:
+                job["status"] = "completed"
+                job["phase"] = "completed"
+                job["phase_started_at"] = time.time()
+                job["bytes_transferred"] = max(
+                    actual_size,
+                    _nonnegative_int(committed_remote_move.get("bytes_transferred")),
+                )
+                job["bytes_total"] = job["bytes_transferred"]
+                job["completed_at"] = time.time()
+                job["error"] = None
+                return
             if peer_operation is not None:
                 try:
                     confirmation = await self.node_registry.request(

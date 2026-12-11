@@ -1439,8 +1439,8 @@ async def agent_virtual_nas_files_check(model_id: str, req: Request):
     _require_agent(req)
     try:
         body = await req.json()
-        if not isinstance(body, dict) or set(body) - {"revision", "files"}:
-            raise ValueError("request may contain only revision and files")
+        if not isinstance(body, dict) or set(body) - {"revision", "files", "drive_id"}:
+            raise ValueError("request may contain only revision, files, and drive_id")
         revision = body.get("revision")
         if not isinstance(revision, str) or not revision.strip():
             raise ValueError("revision must be a non-empty string")
@@ -1451,9 +1451,13 @@ async def agent_virtual_nas_files_check(model_id: str, req: Request):
             or any(not isinstance(item, str) or not item.strip() for item in files)
         ):
             raise ValueError("files must contain at least one repository file")
+        drive_id = body.get("drive_id")
+        if drive_id is not None and not isinstance(drive_id, str):
+            raise ValueError("drive_id must be a string")
+        check_kwargs = {"drive_id": drive_id} if drive_id is not None else {}
         result = await asyncio.to_thread(
             manager.virtual_nas.has_model_files,
-            model_id, revision.strip(), files,
+            model_id, revision.strip(), files, **check_kwargs,
         )
         return _public_storage_payload(result)
     except json.JSONDecodeError as exc:
@@ -1595,11 +1599,13 @@ async def agent_virtual_nas_files_size(
     model_id: str,
     revision: str,
     files: list[str] = Query(min_length=1),
+    drive_id: str | None = None,
 ):
     _require_agent(req)
+    size_kwargs = {"drive_id": drive_id} if drive_id is not None else {}
     result = await asyncio.to_thread(
         manager.virtual_nas.estimate_model_files_bytes,
-        model_id, revision, files,
+        model_id, revision, files, **size_kwargs,
     )
     return _public_storage_payload(result)
 
@@ -1611,11 +1617,13 @@ async def agent_virtual_nas_files_export(
     revision: str,
     requested_revision: str | None = None,
     files: list[str] = Query(min_length=1),
+    drive_id: str | None = None,
 ):
     _require_agent(req)
     try:
+        export_kwargs = {"drive_id": drive_id} if drive_id is not None else {}
         stream = manager.virtual_nas.export_model_files(
-            model_id, revision, files, requested_revision,
+            model_id, revision, files, requested_revision, **export_kwargs,
         )
         return StreamingResponse(stream, media_type=FILE_STREAM_CONTENT_TYPE)
     except (ValueError, LookupError, RuntimeError) as exc:
@@ -1623,7 +1631,9 @@ async def agent_virtual_nas_files_export(
 
 
 @app.put("/api/agent/virtual-nas/models/{model_id:path}/files/import")
-async def agent_virtual_nas_files_import(model_id: str, req: Request):
+async def agent_virtual_nas_files_import(
+    model_id: str, req: Request, drive_id: str | None = None,
+):
     _require_agent(req)
     expected_header = req.headers.get("x-sparkdeck-expected-bytes")
     model_bytes_header = req.headers.get("x-sparkdeck-model-bytes")
@@ -1634,9 +1644,10 @@ async def agent_virtual_nas_files_import(model_id: str, req: Request):
             raise ValueError("X-SparkDeck-Expected-Bytes must not be negative")
         if model_bytes is not None and model_bytes <= 0:
             raise ValueError("X-SparkDeck-Model-Bytes must be positive")
+        import_kwargs = {"drive_id": drive_id} if drive_id is not None else {}
         result = await manager.virtual_nas.import_model_files(
             model_id, req.stream(), expected_bytes=expected_bytes,
-            required_model_bytes=model_bytes,
+            required_model_bytes=model_bytes, **import_kwargs,
         )
         return _public_storage_payload(result)
     except (TypeError, ValueError, LookupError, RuntimeError) as exc:
@@ -4271,9 +4282,23 @@ async def v1_model_preparation(req: Request):
                     str(plan.get("reason") or "model preparation is not eligible")
                 )
             seed = download_node_id or node_ids[0]
+            resolved_drive_map: dict[str, str] = {}
+            for item in plan.get("targets") or []:
+                nid = item.get("node_id")
+                did = item.get("drive_id")
+                if nid in node_ids and did:
+                    resolved_drive_map[str(nid)] = str(did)
+            if target_drive_ids:
+                for nid, did in target_drive_ids.items():
+                    if nid in node_ids and did:
+                        resolved_drive_map[str(nid)] = str(did)
             if len(set(node_ids)) == 1:
-                seed_drive = (target_drive_ids or {}).get(seed)
-                sel_kwargs = {"drive_id": seed_drive} if seed_drive else {}
+                seed_drive = resolved_drive_map.get(seed)
+                sel_kwargs = (
+                    {"drive_id": seed_drive}
+                    if seed_drive and seed_drive != "default"
+                    else {}
+                )
                 result = await manager.queue_selected_model_files(
                     plan, seed, files, **sel_kwargs,
                 )
@@ -4287,8 +4312,14 @@ async def v1_model_preparation(req: Request):
                 })
             # Multiple destinations seed once from the Hub, then fan out
             # file-scoped Virtual NAS streams between nodes.
+            dist_kwargs = (
+                {"target_drive_ids": resolved_drive_map}
+                if any(v != "default" for v in resolved_drive_map.values())
+                else {}
+            )
             _spawn_artifact_pull(sparkdeck.distribute_gguf_pull(
                 model_id, artifact, revision or "main", node_ids, seed,
+                **dist_kwargs,
             ))
             return _public_storage_payload({
                 "job_ids": [], "jobs": [],

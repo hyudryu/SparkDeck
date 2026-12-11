@@ -3181,6 +3181,7 @@ class SparkDeckService:
     async def distribute_gguf_pull(
         self, repository: str, artifact: str, revision: str,
         node_ids: list[str], download_node_id: str | None = None,
+        *, target_drive_ids: dict[str, str] | None = None,
     ) -> dict:
         """Pull one GGUF artifact: seed it from the Hub, fan out file-scoped.
 
@@ -3190,9 +3191,14 @@ class SparkDeckService:
         """
         files = self.public_gguf_pull_files(repository, artifact)
         resolved_revision = await self._resolved_model_revision(repository, revision)
+        dist_kwargs = (
+            {"target_drive_ids": target_drive_ids}
+            if target_drive_ids else {}
+        )
         await self._distribute_gguf_artifact(
             repository, resolved_revision, files,
             node_ids, download_node_id, revision,
+            **dist_kwargs,
         )
         return {
             "model_id": repository, "artifact": artifact, "files": files,
@@ -3431,6 +3437,7 @@ class SparkDeckService:
         self, repository: str, resolved_revision: str, selected_files: list[str],
         home_node_ids: list[str], download_node_id: str | None,
         requested_revision: str,
+        *, target_drive_ids: dict[str, str] | None = None,
     ) -> None:
         """Place the selected GGUF files on every home node with one Hub pull.
 
@@ -3442,6 +3449,9 @@ class SparkDeckService:
         selective snapshots are not complete revisions, and targets may
         already cache the same repository under another quantization.
         """
+        from .storage_drives import DEFAULT_DRIVE_ID, validate_drive_id
+        from .virtual_nas import VIRTUAL_NAS_MULTI_DRIVE_CAPABILITY
+
         await self.manager.selected_cluster_nodes(home_node_ids)
         if download_node_id is not None and download_node_id not in home_node_ids:
             raise ValueError("download_node_id must be one of the selected nodes")
@@ -3449,6 +3459,16 @@ class SparkDeckService:
             raise RuntimeError(
                 "Virtual NAS is required to distribute GGUF artifacts between nodes"
             )
+        normalized_drives = {
+            str(k): validate_drive_id(v)
+            for k, v in (target_drive_ids or {}).items()
+            if k and v
+        }
+
+        def drive_for(nid: str) -> str | None:
+            chosen = normalized_drives.get(nid)
+            return chosen if chosen and chosen != DEFAULT_DRIVE_ID else None
+
         # Validate the whole set before any Hub download starts so a mixed
         # cluster fails fast instead of after creating partial side effects.
         unsupported = [
@@ -3461,11 +3481,27 @@ class SparkDeckService:
                 "node(s) do not support selective model file transfers; "
                 "update their SparkDeck agent: " + ", ".join(unsupported)
             )
+        unsupported_drives = [
+            node_id for node_id in home_node_ids
+            if node_id != LOCAL_NODE_ID
+            and drive_for(node_id) is not None
+            and not await self.manager.node_supports_capability(
+                node_id, VIRTUAL_NAS_MULTI_DRIVE_CAPABILITY,
+            )
+        ]
+        if unsupported_drives:
+            raise RuntimeError(
+                "node(s) do not support secondary storage drives; "
+                "update their SparkDeck agent: " + ", ".join(unsupported_drives)
+            )
         complete: dict[str, bool] = {}
         for node_id in home_node_ids:
             try:
+                node_drive = drive_for(node_id)
+                check_kwargs = {"drive_id": node_drive} if node_drive else {}
                 complete[node_id] = await self.manager.node_has_model_files(
                     node_id, repository, resolved_revision, selected_files,
+                    **check_kwargs,
                 )
             except Exception:
                 # A node that cannot answer the presence check (for example a
@@ -3479,10 +3515,18 @@ class SparkDeckService:
         sources = [node_id for node_id in home_node_ids if complete[node_id]]
         if sources:
             source = download_node_id if download_node_id in sources else sources[0]
+            src_drive = drive_for(source)
             for node_id in targets:
+                tx_kwargs: dict[str, Any] = {}
+                if src_drive:
+                    tx_kwargs["source_drive_id"] = src_drive
+                dst_drive = drive_for(node_id)
+                if dst_drive:
+                    tx_kwargs["target_drive_id"] = dst_drive
                 await self.manager.node_transfer_model_files(
                     source, node_id, repository, resolved_revision,
                     selected_files, requested_revision,
+                    **tx_kwargs,
                 )
             return
         candidates = [download_node_id] if download_node_id else [
@@ -3491,10 +3535,13 @@ class SparkDeckService:
         ]
         failures: list[str] = []
         for candidate in candidates:
+            cand_drive = drive_for(candidate)
+            dl_kwargs = {"drive_id": cand_drive} if cand_drive else {}
             try:
                 await self.manager.node_download_model_files(
                     candidate, repository, resolved_revision, selected_files,
                     requested_revision,
+                    **dl_kwargs,
                 )
             except Exception as exc:
                 failures.append(f"{candidate}: {exc}")
@@ -3502,9 +3549,16 @@ class SparkDeckService:
             for node_id in targets:
                 if node_id == candidate:
                     continue
+                tx_kwargs = {}
+                if cand_drive:
+                    tx_kwargs["source_drive_id"] = cand_drive
+                dst_drive = drive_for(node_id)
+                if dst_drive:
+                    tx_kwargs["target_drive_id"] = dst_drive
                 await self.manager.node_transfer_model_files(
                     candidate, node_id, repository, resolved_revision,
                     selected_files, requested_revision,
+                    **tx_kwargs,
                 )
             return
         raise RuntimeError(

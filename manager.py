@@ -1118,6 +1118,7 @@ class Manager:
             internet_transfer_lock=self.internet_transfer_lock,
             dispatched_download_lock=self.dispatched_download_lock,
             drives_provider=self.configured_storage_drives,
+            model_in_use_checker=self._virtual_nas_model_in_use,
         )
         # Embedding inference keeps its own virtual environment and worker
         # processes: the controller's dependency set stays untouched, and a
@@ -3395,6 +3396,10 @@ class Manager:
             raise ValueError("Hugging Face did not report every selected file")
         return total
 
+    async def _virtual_nas_model_in_use(self, model_id: str, drive_id: str) -> bool:
+        """Check whether a local deployment actively mounts this model's drive."""
+        return await self._local_model_uses_cache(model_id, drive_id=drive_id)
+
     async def queue_virtual_nas_transfer(
         self, model_id: str, source_node_id: str,
         target_node_ids: list[str], revision: str | None = None,
@@ -3408,6 +3413,13 @@ class Manager:
         transfer_targets: list[dict[str, str]] | None = None,
         mode: str = "copy",
     ) -> dict:
+        if str(mode or "copy").strip().lower() == "move" and source_node_id == LOCAL_NODE_ID:
+            if await self._local_model_uses_cache(
+                model_id, drive_id=validate_drive_id(source_drive_id),
+            ):
+                raise RuntimeError(
+                    "model is in use by a local deployment and cannot be moved"
+                )
         result = await self.virtual_nas.queue_transfer(
             model_id, source_node_id, target_node_ids, revision,
             workflow_id, workflow_node_ids, requested_revision,
@@ -3871,19 +3883,29 @@ class Manager:
 
     async def node_has_model_files(
         self, node_id: str, model_id: str, revision: str, filenames: list[str],
+        *, drive_id: str | None = None,
     ) -> bool:
         """Report whether one node's cache already holds every selected file."""
         model_id = validate_model_id(model_id)
+        target_drive = validate_drive_id(drive_id) if drive_id is not None else None
         if node_id == LOCAL_NODE_ID:
+            check_kwargs = (
+                {"drive_id": target_drive}
+                if target_drive is not None and target_drive != DEFAULT_DRIVE_ID
+                else {}
+            )
             result = await asyncio.to_thread(
                 self.virtual_nas.has_model_files,
-                model_id, revision, filenames,
+                model_id, revision, filenames, **check_kwargs,
             )
             return bool(result["complete"])
+        body: dict[str, Any] = {"revision": revision, "files": list(filenames)}
+        if target_drive is not None and target_drive != DEFAULT_DRIVE_ID:
+            body["drive_id"] = target_drive
         result = await self.node_registry.request(
             node_id, "POST",
             f"/api/agent/virtual-nas/models/{quote(model_id, safe='')}/files/check",
-            json_body={"revision": revision, "files": list(filenames)},
+            json_body=body,
             timeout=60,
         )
         return bool((result or {}).get("complete"))
@@ -3909,18 +3931,26 @@ class Manager:
     async def node_download_model_files(
         self, node_id: str, model_id: str, revision: str, filenames: list[str],
         requested_revision: str | None = None,
+        *, drive_id: str | None = None,
     ) -> dict:
         """Seed an exact file subset into one node's cache and await it."""
         model_id = validate_model_id(model_id)
+        target_drive = validate_drive_id(drive_id) if drive_id is not None else None
         if not await self.node_supports_selective_downloads(node_id):
             raise RuntimeError(
                 f"node '{node_id}' does not support selective model file downloads; "
                 "update its SparkDeck agent"
             )
         if node_id == LOCAL_NODE_ID:
+            dl_kwargs = (
+                {"drive_id": target_drive}
+                if target_drive is not None and target_drive != DEFAULT_DRIVE_ID
+                else {}
+            )
             return await self.virtual_nas.download_model_files_checked(
                 model_id, revision, filenames,
                 requested_revision=requested_revision,
+                **dl_kwargs,
             )
         # Forward the controller credential (possibly an explicit empty
         # value) so the agent downloads as the same HF account the
@@ -3934,6 +3964,8 @@ class Manager:
             "hf_token": self._resolved_hf_token() or "",
             "files": list(filenames),
         }
+        if target_drive is not None and target_drive != DEFAULT_DRIVE_ID:
+            download_body["drive_id"] = target_drive
         bandwidth_mbps = self.virtual_nas._download_bandwidth_mbps()
         # The request names its exact files and the selected-file estimate
         # exists, so size the deadline from those bytes: the unknown-size
@@ -3986,11 +4018,20 @@ class Manager:
         self, source_node_id: str, target_node_id: str,
         model_id: str, revision: str, filenames: list[str],
         requested_revision: str | None = None,
+        *,
+        source_drive_id: str | None = None,
+        target_drive_id: str | None = None,
     ) -> dict:
         """Stream a file-scoped snapshot subset between two cluster nodes."""
+        tx_kwargs: dict[str, Any] = {}
+        if source_drive_id is not None and validate_drive_id(source_drive_id) != DEFAULT_DRIVE_ID:
+            tx_kwargs["source_drive_id"] = validate_drive_id(source_drive_id)
+        if target_drive_id is not None and validate_drive_id(target_drive_id) != DEFAULT_DRIVE_ID:
+            tx_kwargs["target_drive_id"] = validate_drive_id(target_drive_id)
         return await self.virtual_nas.transfer_model_files(
             model_id, revision, filenames,
             source_node_id, target_node_id, requested_revision,
+            **tx_kwargs,
         )
 
     async def virtual_nas_transfer_preflight(
@@ -4015,23 +4056,24 @@ class Manager:
             if k
         }
         nodes = await self.model_cache_inventory()
-        active_jobs = {}
-        conflicting_jobs = {}
-        active_candidates: list[tuple[dict, str]] = []
+        active_jobs: dict[tuple[str, str], dict] = {}
+        conflicting_jobs: dict[tuple[str, str], dict] = {}
+        active_candidates: list[tuple[dict, str, str]] = []
         for job in self.virtual_nas_transfers()["items"]:
             if (
                 job.get("model_id") != model_id
                 or job.get("status") not in {"queued", "running"}
             ):
                 continue
+            job_drive = validate_drive_id(job.get("target_drive_id"))
             try:
                 job_revision = validate_revision(
                     job.get("requested_revision") or job.get("revision")
                 )
             except ValueError:
-                conflicting_jobs[job["target_node_id"]] = job
+                conflicting_jobs[(str(job["target_node_id"]), job_drive)] = job
                 continue
-            active_candidates.append((job, job_revision))
+            active_candidates.append((job, job_revision, job_drive))
         resolved_revision = None
         download_size = None
         download_error = None
@@ -4061,15 +4103,16 @@ class Manager:
                 # weights. Download eligibility still requires Hub metadata.
                 if IMMUTABLE_HF_REVISION.fullmatch(required_revision):
                     resolved_revision = required_revision
-        for job, job_revision in active_candidates:
+        for job, job_revision, job_drive in active_candidates:
+            job_key = (str(job["target_node_id"]), job_drive)
             if (
                 resolved_revision
                 and job_revision == required_revision
                 and job.get("revision") == resolved_revision
             ):
-                active_jobs[job["target_node_id"]] = job
+                active_jobs[job_key] = job
             else:
-                conflicting_jobs[job["target_node_id"]] = job
+                conflicting_jobs[job_key] = job
         sources = []
         for node in nodes:
             if not node.get("online"):
@@ -4128,15 +4171,15 @@ class Manager:
                     and required_revision in (existing_any.get("revisions") or [])
                 )
             ))
-            active = active_jobs.get(node_id)
-            conflicting = conflicting_jobs.get(node_id)
-            conflict_reason = (
-                "Another revision of this model is already being prepared"
-                if conflicting else None
-            )
             drive_options: list[dict] = []
             for drive in node_drives:
                 d_id = validate_drive_id(drive.get("id"))
+                d_active = active_jobs.get((str(node_id), d_id))
+                d_conflicting = conflicting_jobs.get((str(node_id), d_id))
+                d_conflict_reason = (
+                    "Another revision of this model is already being prepared"
+                    if d_conflicting else None
+                )
                 d_label = str(drive.get("label") or (DEFAULT_DRIVE_LABEL if d_id == DEFAULT_DRIVE_ID else d_id))
                 d_is_primary = bool(drive.get("is_primary", d_id == DEFAULT_DRIVE_ID))
                 d_models = list(drive.get("models") or [])
@@ -4190,10 +4233,10 @@ class Manager:
                     d_dl_ok, d_dl_reason = False, "Hugging Face download size is unavailable"
                 elif not node.get("online"):
                     d_dl_ok, d_dl_reason = False, "Node is offline"
-                elif active is not None:
-                    d_dl_ok, d_dl_reason = False, f"Model preparation already {active['status']}"
-                elif conflicting is not None:
-                    d_dl_ok, d_dl_reason = False, conflict_reason
+                elif d_active is not None:
+                    d_dl_ok, d_dl_reason = False, f"Model preparation already {d_active['status']}"
+                elif d_conflicting is not None:
+                    d_dl_ok, d_dl_reason = False, d_conflict_reason
                 elif not node.get("virtual_nas_download_capable"):
                     d_dl_ok, d_dl_reason = False, "Node must be updated before downloading from Hugging Face"
                 elif not d_multi_ok:
@@ -4215,10 +4258,10 @@ class Manager:
                     d_tx_ok, d_tx_reason = False, "A cache for this model already exists on the target"
                 elif not node.get("online"):
                     d_tx_ok, d_tx_reason = False, "Node is offline"
-                elif active is not None:
-                    d_tx_ok, d_tx_reason = False, f"Transfer already {active['status']}"
-                elif conflicting is not None:
-                    d_tx_ok, d_tx_reason = False, conflict_reason
+                elif d_active is not None:
+                    d_tx_ok, d_tx_reason = False, f"Transfer already {d_active['status']}"
+                elif d_conflicting is not None:
+                    d_tx_ok, d_tx_reason = False, d_conflict_reason
                 elif not d_multi_ok:
                     d_tx_ok, d_tx_reason = False, "Node must be updated before transferring to a secondary drive"
                 elif d_free is None:
@@ -4236,10 +4279,10 @@ class Manager:
                     d_tad_ok, d_tad_reason = False, "A cache for this model already exists on the target"
                 elif not node.get("online"):
                     d_tad_ok, d_tad_reason = False, "Node is offline"
-                elif active is not None:
-                    d_tad_ok, d_tad_reason = False, f"Model preparation already {active['status']}"
-                elif conflicting is not None:
-                    d_tad_ok, d_tad_reason = False, conflict_reason
+                elif d_active is not None:
+                    d_tad_ok, d_tad_reason = False, f"Model preparation already {d_active['status']}"
+                elif d_conflicting is not None:
+                    d_tad_ok, d_tad_reason = False, d_conflict_reason
                 elif not d_multi_ok:
                     d_tad_ok, d_tad_reason = False, "Node must be updated before transferring to a secondary drive"
                 elif d_free is None:
@@ -4258,6 +4301,11 @@ class Manager:
                     "has_partial_model_cache": bool(d_existing and (
                         d_existing.get("partial") or d_existing.get("has_partial_download")
                     )),
+                    "active_job_id": d_active.get("id") if d_active else None,
+                    "active_job_status": d_active.get("status") if d_active else None,
+                    "active_job_kind": d_active.get("kind") if d_active else None,
+                    "has_preparation_conflict": d_conflicting is not None,
+                    "preparation_conflict_reason": d_conflict_reason,
                     "eligible": d_tx_ok,
                     "reason": d_tx_reason,
                     "download_eligible": d_dl_ok,
@@ -4322,11 +4370,11 @@ class Manager:
                 "reason": reason,
                 "free_bytes": free_bytes,
                 "required_free_bytes": required_free,
-                "active_job_id": active.get("id") if active else None,
-                "active_job_status": active.get("status") if active else None,
-                "active_job_kind": active.get("kind") if active else None,
-                "has_preparation_conflict": conflicting is not None,
-                "preparation_conflict_reason": conflict_reason,
+                "active_job_id": selected_drive["active_job_id"],
+                "active_job_status": selected_drive["active_job_status"],
+                "active_job_kind": selected_drive["active_job_kind"],
+                "has_preparation_conflict": selected_drive["has_preparation_conflict"],
+                "preparation_conflict_reason": selected_drive["preparation_conflict_reason"],
                 "has_required_weights": has_required_weights,
                 "has_model_cache": selected_drive["has_model_cache"],
                 "has_partial_model_cache": bool(
@@ -13777,9 +13825,21 @@ class Manager:
         if artifact:
             rel = str(artifact).strip().replace("\\", "/")
             if rel and not rel.startswith("/") and ".." not in rel.split("/"):
+                shard = _LLAMA_GGUF_SHARD_PATTERN.match(Path(rel).name)
+                if shard:
+                    count = int(shard.group("count"))
+                    required_files = [
+                        (
+                            Path(rel).parent
+                            / f"{shard.group('stem')}-{index:05d}-of-{count:05d}.gguf"
+                        ).as_posix()
+                        for index in range(1, count + 1)
+                    ]
+                else:
+                    required_files = [rel]
                 for drive in drives:
                     hub = drive.hub_path
-                    if (hub / rel).is_file():
+                    if all((hub / candidate).is_file() for candidate in required_files):
                         return str(drive.path)
 
         if model:
@@ -23384,8 +23444,7 @@ class Manager:
 
     def _scan_gguf_models(self) -> list[dict]:
         """Scan all configured HF hub caches for GGUF repos. Sync; call via to_thread."""
-        models = []
-        seen_repos: set[str] = set()
+        models_by_repo: dict[str, dict] = {}
         repo_dirs = [
             repo_dir
             for drive in self.configured_storage_drives()
@@ -23397,9 +23456,6 @@ class Manager:
             if len(parts) != 2:
                 continue
             repo_id = f"{parts[0]}/{parts[1]}"
-            if repo_id in seen_repos:
-                continue
-            seen_repos.add(repo_id)
             snaps = sorted((repo_dir / "snapshots").glob("*")) if (repo_dir / "snapshots").is_dir() else []
             if not snaps:
                 continue
@@ -23465,25 +23521,53 @@ class Manager:
             )
             if not variants:
                 continue
-            models.append({
-                "id": repo_id,
-                "name": parts[1],
-                "is_gguf": True,
-                "is_vision": mmproj is not None,
-                "size_bytes": total,
-                "last_modified": latest or None,
-                "cache_path": str(repo_dir),
-                "mmproj": mmproj,
-                "dspark_drafts": sorted(
-                    dspark_drafts,
-                    key=lambda d: (
-                        0 if d["quant"] == "Q8_0" else
-                        1 if d["quant"] == "BF16" else 2,
-                        d["filename"].lower(),
+            existing = models_by_repo.get(repo_id)
+            if existing is None:
+                models_by_repo[repo_id] = {
+                    "id": repo_id,
+                    "name": parts[1],
+                    "is_gguf": True,
+                    "is_vision": mmproj is not None,
+                    "size_bytes": total,
+                    "last_modified": latest or None,
+                    "cache_path": str(repo_dir),
+                    "mmproj": mmproj,
+                    "dspark_drafts": sorted(
+                        dspark_drafts,
+                        key=lambda d: (
+                            0 if d["quant"] == "Q8_0" else
+                            1 if d["quant"] == "BF16" else 2,
+                            d["filename"].lower(),
+                        ),
                     ),
-                ),
-                "variants": variants,
-            })
+                    "variants": variants,
+                }
+            else:
+                existing_quants = {v["quant"] for v in existing["variants"]}
+                new_variants = [v for v in variants if v["quant"] not in existing_quants]
+                if new_variants:
+                    existing["variants"] = sorted(
+                        [*existing["variants"], *new_variants],
+                        key=lambda v: -v["size_bytes"],
+                    )
+                    existing["size_bytes"] += sum(v["size_bytes"] for v in new_variants)
+                if mmproj and not existing.get("mmproj"):
+                    existing["mmproj"] = mmproj
+                    existing["is_vision"] = True
+                if latest and (not existing.get("last_modified") or latest > existing["last_modified"]):
+                    existing["last_modified"] = latest
+                existing_draft_names = {d["filename"] for d in existing["dspark_drafts"]}
+                new_drafts = [d for d in dspark_drafts if d["filename"] not in existing_draft_names]
+                if new_drafts:
+                    existing["dspark_drafts"] = sorted(
+                        [*existing["dspark_drafts"], *new_drafts],
+                        key=lambda d: (
+                            0 if d["quant"] == "Q8_0" else
+                            1 if d["quant"] == "BF16" else 2,
+                            d["filename"].lower(),
+                        ),
+                    )
+        models = list(models_by_repo.values())
         models.sort(key=lambda x: x["name"].lower())
         return models
 

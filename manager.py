@@ -99,6 +99,7 @@ from sparkdeck.virtual_nas import (
     VIRTUAL_NAS_FILES_DOWNLOAD_CAPABILITY,
     VIRTUAL_NAS_MULTI_DRIVE_CAPABILITY,
     VirtualNAS,
+    _complete_snapshot_revisions,
     _is_complete_repository,
     cached_download_bytes,
     download_required_free_bytes,
@@ -4117,23 +4118,33 @@ class Manager:
         for node in nodes:
             if not node.get("online"):
                 continue
-            model = next((
-                item for item in node.get("models", [])
-                if item.get("model_id") == model_id
-                and self._model_has_pinned_revision(
-                    item, required_revision, resolved_revision,
-                )
-                and self._byte_count(item.get("size_bytes"))
-                and item.get("transferable") is not False
-            ), None)
-            if model:
-                sources.append({
-                    "node_id": node.get("id"),
-                    "node_name": node.get("name"),
-                    "drive_id": validate_drive_id(model.get("drive_id")),
-                    "size_bytes": self._byte_count(model.get("size_bytes")),
-                })
-        sources.sort(key=lambda item: (item["size_bytes"], str(item["node_id"])))
+            raw_drives = node.get("drives")
+            drive_entries = (
+                [d for d in raw_drives if isinstance(d, dict)]
+                if isinstance(raw_drives, list) and raw_drives
+                else [{"id": DEFAULT_DRIVE_ID, "models": list(node.get("models") or [])}]
+            )
+            for drive in drive_entries:
+                drive_id = validate_drive_id(drive.get("id"))
+                model = next((
+                    item for item in (drive.get("models") or [])
+                    if item.get("model_id") == model_id
+                    and self._model_has_pinned_revision(
+                        item, required_revision, resolved_revision,
+                    )
+                    and self._byte_count(item.get("size_bytes"))
+                    and item.get("transferable") is not False
+                ), None)
+                if model:
+                    sources.append({
+                        "node_id": node.get("id"),
+                        "node_name": node.get("name"),
+                        "drive_id": validate_drive_id(model.get("drive_id") or drive_id),
+                        "size_bytes": self._byte_count(model.get("size_bytes")),
+                    })
+        sources.sort(
+            key=lambda item: (item["size_bytes"], str(item["node_id"]), str(item["drive_id"]))
+        )
         source = sources[0] if sources else None
         required_free = (
             transfer_required_free_bytes(source["size_bytes"])
@@ -4157,20 +4168,29 @@ class Manager:
                     "models": list(node.get("models") or []),
                 }]
             explicit_drive_id = requested_drives.get(str(node_id))
-            existing_any = next((
-                item for item in node.get("models", [])
+            all_node_models = [
+                item
+                for drive in node_drives
+                for item in (drive.get("models") or [])
                 if item.get("model_id") == model_id
-            ), None)
-            has_required_weights = bool(existing_any and (
+            ]
+            if not all_node_models:
+                all_node_models = [
+                    item for item in (node.get("models") or [])
+                    if item.get("model_id") == model_id
+                ]
+            existing_any = all_node_models[0] if all_node_models else None
+            has_required_weights = any(
                 self._model_has_pinned_revision(
-                    existing_any, required_revision, resolved_revision,
+                    item, required_revision, resolved_revision,
                 )
                 or (
                     not self.virtual_nas_enabled()
-                    and not existing_any.get("partial")
-                    and required_revision in (existing_any.get("revisions") or [])
+                    and not item.get("partial")
+                    and required_revision in (item.get("revisions") or [])
                 )
-            ))
+                for item in all_node_models
+            )
             drive_options: list[dict] = []
             for drive in node_drives:
                 d_id = validate_drive_id(drive.get("id"))
@@ -4329,9 +4349,15 @@ class Manager:
                     )
             else:
                 primary_opt = drive_options[0]
+                ready_drive = next(
+                    (d for d in drive_options if d["has_required_weights"]),
+                    None,
+                )
                 if len(drive_options) == 1:
                     selected_drive = primary_opt
-                elif primary_opt["has_required_weights"] or primary_opt["eligible"] or primary_opt["download_eligible"] or primary_opt["transfer_after_download_eligible"]:
+                elif ready_drive is not None:
+                    selected_drive = ready_drive
+                elif primary_opt["eligible"] or primary_opt["download_eligible"] or primary_opt["transfer_after_download_eligible"]:
                     selected_drive = primary_opt
                 else:
                     fit_candidates = [
@@ -4658,8 +4684,19 @@ class Manager:
         missing = []
         for node_id in node_ids:
             node = inventory.get(str(node_id)) or {}
+            raw_drives = node.get("drives")
+            drive_models = (
+                [
+                    item
+                    for drive in raw_drives
+                    if isinstance(drive, dict)
+                    for item in (drive.get("models") or [])
+                ]
+                if isinstance(raw_drives, list) and raw_drives
+                else list(node.get("models") or [])
+            )
             model = next((
-                item for item in node.get("models") or []
+                item for item in drive_models
                 if item.get("model_id") == model_id
                 and self._model_has_pinned_revision(
                     item, requested_revision, resolved_revision,
@@ -13807,13 +13844,15 @@ class Manager:
         *,
         artifact: str | None = None,
         drive_id: str | None = None,
+        revision: str | None = None,
     ) -> str:
         """Select which configured drive's HF cache root should be mounted.
 
         If ``drive_id`` is explicitly requested, use that drive. Otherwise scan
         configured drives (primary first, then secondary drives) and return the
-        drive that already holds the requested artifact or complete Hugging
-        Face repository snapshot. Falls back to the primary ``hf_cache``.
+        drive that already holds the requested artifact, exact prepared
+        ``revision``, or complete Hugging Face repository snapshot. Falls back
+        to the primary ``hf_cache``.
         """
         default_cache = str(self.settings.get("hf_cache") or DEFAULT_HF_CACHE)
         drives = self.configured_storage_drives()
@@ -13850,17 +13889,38 @@ class Manager:
             if validated:
                 owner, repo = validated.split("/", 1)
                 cache_name = f"models--{owner}--{repo}"
-                # Prefer a complete repository on any drive (primary first),
-                # then fall back to any drive that holds a partial cache.
+                wanted_rev = str(revision or "").strip()
+                # Prefer a drive holding the exact requested revision first,
+                # then any complete repository (primary first), then a partial
+                # cache.
+                complete_match: str | None = None
                 partial_match: str | None = None
                 for drive in drives:
                     candidate = drive.hub_path / cache_name
                     if not candidate.is_dir() or candidate.is_symlink():
                         continue
-                    if _is_complete_repository(candidate):
-                        return str(drive.path)
+                    complete_revs = _complete_snapshot_revisions(candidate)
+                    if wanted_rev and complete_revs:
+                        if wanted_rev in complete_revs:
+                            return str(drive.path)
+                        refs_dir = candidate / "refs"
+                        if refs_dir.is_dir() and not refs_dir.is_symlink():
+                            try:
+                                ref_file = (refs_dir / wanted_rev).resolve(strict=True)
+                                if (
+                                    ref_file.is_file()
+                                    and ref_file.is_relative_to(refs_dir.resolve(strict=True))
+                                    and ref_file.read_text(encoding="utf-8").strip() in complete_revs
+                                ):
+                                    return str(drive.path)
+                            except (OSError, ValueError):
+                                pass
+                    if complete_revs and complete_match is None:
+                        complete_match = str(drive.path)
                     if partial_match is None:
                         partial_match = str(drive.path)
+                if complete_match is not None:
+                    return complete_match
                 if partial_match is not None:
                     return partial_match
         return default_cache
@@ -20343,7 +20403,12 @@ class Manager:
                 # ``model`` also mounts a controller-local checkpoint directory,
                 # which the loader would otherwise not find inside the container.
                 "volumes": self._build_volumes(
-                    model, self._resolve_hf_cache_for_model(model), image,
+                    model,
+                    self._resolve_hf_cache_for_model(
+                        model,
+                        revision=self._cli_option(list(extra_args or []), {"--revision"}),
+                    ),
+                    image,
                 ),
                 "ipc_mode": "host",
                 "shm_size": shm_size or self.settings["shm_size"],
@@ -20510,7 +20575,12 @@ class Manager:
                 # TensorFold resolves the checkpoint through the Hugging Face
                 # cache, which the image mounts at its declared HF_HOME target.
                 "volumes": self._build_volumes(
-                    model, self._resolve_hf_cache_for_model(model), image,
+                    model,
+                    self._resolve_hf_cache_for_model(
+                        model,
+                        revision=self._cli_option(list(extra_args or []), {"--revision"}),
+                    ),
+                    image,
                 ),
                 "ipc_mode": "host",
                 "shm_size": shm_size or self.settings["shm_size"],
@@ -21377,7 +21447,10 @@ class Manager:
                 runtime_file_mounts,
                 self._build_volumes(
                     model,
-                    self._resolve_hf_cache_for_model(model),
+                    self._resolve_hf_cache_for_model(
+                        model,
+                        revision=self._cli_option(list(extra_args or []), {"--revision"}),
+                    ),
                     image or self.settings.get("vllm_image"),
                 ),
             )
@@ -21525,7 +21598,12 @@ class Manager:
                     "name": name,
                     "detach": True,
                     "volumes": self._build_volumes(
-                        model, self._resolve_hf_cache_for_model(model), image,
+                        model,
+                        self._resolve_hf_cache_for_model(
+                            model,
+                            revision=self._cli_option(list(extra_args or []), {"--revision"}),
+                        ),
+                        image,
                     ),
                     "ipc_mode": "host",
                     "shm_size": managed_shm_size,
@@ -21690,7 +21768,12 @@ class Manager:
                     "name": name,
                     "detach": True,
                     "volumes": self._build_volumes(
-                        model, self._resolve_hf_cache_for_model(model), image,
+                        model,
+                        self._resolve_hf_cache_for_model(
+                            model,
+                            revision=self._cli_option(list(extra_args or []), {"--revision"}),
+                        ),
+                        image,
                     ),
                     "ipc_mode": "host",
                     "shm_size": managed_shm_size,
@@ -23224,6 +23307,20 @@ class Manager:
             def _cached(
                 repo_id=repo_id, resolved=resolved, want=want,
             ) -> bool:
+                drives_inv = getattr(nas, "drives_inventory", None)
+                if callable(drives_inv):
+                    raw_drives = drives_inv()
+                    if isinstance(raw_drives, list) and raw_drives:
+                        for drive in raw_drives:
+                            if not isinstance(drive, dict):
+                                continue
+                            for item in drive.get("models") or []:
+                                if (
+                                    item.get("model_id") == repo_id
+                                    and nas._has_revision(item, resolved, want)
+                                ):
+                                    return True
+                        return False
                 return any(
                     item.get("model_id") == repo_id
                     and nas._has_revision(item, resolved, want)

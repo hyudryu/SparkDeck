@@ -670,6 +670,106 @@ class LaunchResolutionAndApiTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(found[0]["id"], "org/demo-gguf")
             self.assertEqual(found[0]["variants"][0]["quant"], "Q4_K_M")
 
+    def test_resolve_hf_cache_prefers_drive_holding_prepared_revision(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            d1 = base / "primary"
+            d2 = base / "nvme2"
+            old_rev = "1" * 40
+            new_rev = "2" * 40
+            _create_complete_model(d1 / "hub", "org/model", revision=old_rev, payload=b"old")
+            _create_complete_model(d2 / "hub", "org/model", revision=new_rev, payload=b"new")
+
+            mgr = manager_module.Manager.__new__(manager_module.Manager)
+            mgr.settings = {
+                "hf_cache": str(d1),
+                "storage_drives": [{"id": "nvme2", "label": "NVMe 2", "path": str(d2)}],
+            }
+            self.assertEqual(
+                Path(mgr._resolve_hf_cache_for_model("org/model", revision=new_rev)).resolve(),
+                d2.resolve(),
+            )
+            self.assertEqual(
+                Path(mgr._resolve_hf_cache_for_model("org/model", revision=old_rev)).resolve(),
+                d1.resolve(),
+            )
+
+    async def test_preflight_discovers_cached_source_on_secondary_drive_at_target_revision(self):
+        old_rev = "1" * 40
+        new_rev = "2" * 40
+        mgr = manager_module.Manager.__new__(manager_module.Manager)
+        mgr.settings = {"virtual_nas_enabled": True}
+        mgr.virtual_nas = AsyncMock()
+        mgr.virtual_nas.resolve_download_revision = AsyncMock(return_value={
+            "requested_revision": new_rev,
+            "resolved_revision": new_rev,
+            "size_bytes": 2000,
+        })
+        mgr.virtual_nas_transfers = lambda: {"items": []}
+        mgr.model_cache_inventory = AsyncMock(return_value=[
+            {
+                "id": "local",
+                "name": "Controller",
+                "online": True,
+                "virtual_nas_download_capable": True,
+                "multi_drive_capable": True,
+                "cache_free_size": 10**10,
+                "free_size": 10**10,
+                "total_size": 10**11,
+                # Aggregated models list reflects only primary drive's older rev.
+                "models": [{
+                    "model_id": "org/model", "drive_id": DEFAULT_DRIVE_ID,
+                    "size_bytes": 1000, "partial": False,
+                    "revisions": [old_rev], "revision_refs": {"main": old_rev},
+                }],
+                "drives": [
+                    {
+                        "id": DEFAULT_DRIVE_ID, "label": "Primary", "is_primary": True,
+                        "free_size": 10**10, "total_size": 10**11,
+                        "models": [{
+                            "model_id": "org/model", "drive_id": DEFAULT_DRIVE_ID,
+                            "size_bytes": 1000, "partial": False,
+                            "revisions": [old_rev], "revision_refs": {"main": old_rev},
+                        }],
+                    },
+                    {
+                        "id": "nvme2", "label": "NVMe 2", "is_primary": False,
+                        "free_size": 10**10, "total_size": 10**11,
+                        "models": [{
+                            "model_id": "org/model", "drive_id": "nvme2",
+                            "size_bytes": 2000, "partial": False,
+                            "revisions": [new_rev], "revision_refs": {"main": new_rev},
+                        }],
+                    },
+                ],
+            },
+            {
+                "id": "worker-1",
+                "name": "Worker 1",
+                "online": True,
+                "virtual_nas_download_capable": True,
+                "multi_drive_capable": True,
+                "cache_free_size": 10**10,
+                "free_size": 10**10,
+                "total_size": 10**11,
+                "models": [],
+                "drives": [{
+                    "id": DEFAULT_DRIVE_ID, "label": "Primary", "is_primary": True,
+                    "free_size": 10**10, "total_size": 10**11, "models": [],
+                }],
+            },
+        ])
+
+        preflight = await mgr.virtual_nas_transfer_preflight("org/model", new_rev)
+        self.assertIsNotNone(preflight["source"])
+        self.assertEqual(preflight["source"]["node_id"], "local")
+        self.assertEqual(preflight["source"]["drive_id"], "nvme2")
+        local_target = next(t for t in preflight["targets"] if t["node_id"] == "local")
+        worker_target = next(t for t in preflight["targets"] if t["node_id"] == "worker-1")
+        self.assertTrue(local_target["has_required_weights"])
+        self.assertEqual(local_target["drive_id"], "nvme2")
+        self.assertTrue(worker_target["eligible"])
+
 
 if __name__ == "__main__":
     unittest.main()

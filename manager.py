@@ -84,6 +84,7 @@ from sparkdeck.storage_drives import (
     discover_mounted_disks,
     drive_usage,
     find_drive,
+    is_drive_available,
     normalize_storage_drives,
     remove_storage_drive,
     update_storage_drive,
@@ -2371,9 +2372,17 @@ class Manager:
         """Return configured drives on this node with live disk capacity."""
         items: list[dict] = []
         for drive in self.configured_storage_drives():
-            free_bytes, total_bytes = drive_usage(drive.path)
+            available = is_drive_available(drive)
+            if available:
+                free_bytes, total_bytes = drive_usage(
+                    drive.hub_path if not drive.is_primary else drive.path,
+                    allow_parent_fallback=drive.is_primary,
+                )
+            else:
+                free_bytes, total_bytes = None, None
             items.append({
                 **drive.to_config_dict(),
+                "available": available,
                 "free_size": free_bytes,
                 "total_size": total_bytes,
             })
@@ -2417,6 +2426,9 @@ class Manager:
 
     async def remove_local_storage_drive(self, drive_id: str) -> dict:
         target = validate_drive_id(drive_id)
+        if target == DEFAULT_DRIVE_ID:
+            raise ValueError("primary drive cannot be removed")
+        drive = find_drive(self.configured_storage_drives(), target)
         if any(
             job.get("status") in {"queued", "running"}
             and (
@@ -2426,6 +2438,42 @@ class Manager:
             for job in self.virtual_nas.list_transfers()["items"]
         ):
             raise RuntimeError("cannot remove a drive while a transfer or download is active on it")
+        # Protect active deployments whose container mounts or cached models
+        # live on this drive.
+        drive_root_norm = os.path.normcase(
+            os.path.normpath(str(drive.path.expanduser().resolve(strict=False)))
+        )
+        active_container_states = {"created", "restarting", "running", "paused"}
+        try:
+            containers = await self.list_containers()
+        except Exception:
+            containers = []
+        for container in containers:
+            if str(container.get("status") or "").lower() not in active_container_states:
+                continue
+            for mount in container.get("mounts") or []:
+                if not isinstance(mount, dict):
+                    continue
+                src = str(mount.get("Source") or mount.get("source") or "").strip()
+                if not src:
+                    continue
+                src_norm = os.path.normcase(os.path.normpath(src))
+                if src_norm == drive_root_norm or src_norm.startswith(drive_root_norm + os.sep):
+                    raise RuntimeError(
+                        "cannot remove a drive while an active deployment mounts its cache"
+                    )
+        try:
+            drive_models = await asyncio.to_thread(self.virtual_nas.inventory, target)
+        except Exception:
+            drive_models = []
+        for item in drive_models:
+            cached_model_id = str(item.get("model_id") or "")
+            if cached_model_id and await self._local_model_uses_cache(
+                cached_model_id, drive_id=target,
+            ):
+                raise RuntimeError(
+                    "cannot remove a drive while an active deployment uses its cached models"
+                )
         async with self.lock:
             primary = str(self.settings.get("hf_cache") or DEFAULT_HF_CACHE)
             updated = remove_storage_drive(
@@ -14207,6 +14255,15 @@ class Manager:
 
     def public_settings(self) -> dict:
         public = {k: v for k, v in self.settings.items() if k != "hf_token"}
+        if isinstance(public.get("storage_drives"), list):
+            public["storage_drives"] = [
+                {
+                    "id": item.get("id"),
+                    "label": item.get("label"),
+                }
+                for item in public["storage_drives"]
+                if isinstance(item, dict)
+            ]
         public["hf_token"] = ""
         public["hf_token_configured"] = bool(self._resolved_hf_token())
         return public
@@ -14239,6 +14296,7 @@ class Manager:
                 if k in DEFAULT_SETTINGS and k not in {
                     "cluster_node_hidden_from_dashboard",
                     "routeros_gateway_node_id",
+                    "storage_drives",
                 }:
                     # The UI sends an empty password field when an existing
                     # token should remain unchanged.

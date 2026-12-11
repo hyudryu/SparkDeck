@@ -54,6 +54,7 @@ class StorageDriveConfig:
     label: str
     path: Path
     is_primary: bool = False
+    mountpoint: str | None = None
 
     @property
     def hub_path(self) -> Path:
@@ -73,6 +74,46 @@ class StorageDriveConfig:
             "path": str(self.path),
             "is_primary": self.is_primary,
         }
+
+
+def find_mountpoint(path: Path) -> str | None:
+    """Return the hosting filesystem mountpoint for *path*, or None."""
+    try:
+        probe = Path(path).expanduser().resolve(strict=False)
+    except OSError:
+        probe = Path(path).expanduser()
+    while True:
+        try:
+            if os.path.ismount(probe):
+                return str(probe)
+        except OSError:
+            return None
+        parent = probe.parent
+        if parent == probe:
+            return str(probe)
+        probe = parent
+
+
+def is_drive_available(drive: StorageDriveConfig) -> bool:
+    """Return True if a configured drive is currently mounted and ready.
+
+    Primary drives keep legacy lazy-creation behavior. Secondary drives fail
+    closed whenever their cache directory, ``hub/`` subdirectory, or recorded
+    mountpoint is missing/unmounted so downloads never spill onto the parent
+    system disk.
+    """
+    if drive.is_primary:
+        return True
+    try:
+        if not drive.path.is_dir() or not drive.hub_path.is_dir():
+            return False
+        if drive.mountpoint:
+            mp = Path(drive.mountpoint)
+            if not mp.exists() or not os.path.ismount(mp):
+                return False
+        return True
+    except OSError:
+        return False
 
 
 def validate_drive_id(drive_id: str | None) -> str:
@@ -167,11 +208,15 @@ def normalize_storage_drives(
             continue
         seen_ids.add(drive_id)
         seen_paths.append(path)
-        cleaned.append({
+        entry: dict[str, str] = {
             "id": drive_id,
             "label": label,
             "path": str(path),
-        })
+        }
+        raw_mountpoint = item.get("mountpoint")
+        if isinstance(raw_mountpoint, str) and raw_mountpoint.strip():
+            entry["mountpoint"] = raw_mountpoint.strip()
+        cleaned.append(entry)
     return cleaned
 
 
@@ -202,6 +247,7 @@ def configured_drives(
                 label=item["label"],
                 path=Path(item["path"]),
                 is_primary=False,
+                mountpoint=item.get("mountpoint"),
             )
         )
     return drives
@@ -266,11 +312,15 @@ def add_storage_drive(
     if resolved_path.exists() and not os.access(resolved_path, os.W_OK | os.X_OK):
         raise RuntimeError("storage drive directory is not writable")
 
-    entry = {
+    entry: dict[str, str] = {
         "id": candidate_id,
         "label": cleaned_label,
         "path": str(resolved_path),
     }
+    if resolved_path.exists():
+        mountpoint = find_mountpoint(resolved_path)
+        if mountpoint:
+            entry["mountpoint"] = mountpoint
     return [*normalized, entry], entry
 
 
@@ -316,14 +366,25 @@ def remove_storage_drive(
     return remaining
 
 
-def drive_usage(path: Path) -> tuple[int | None, int | None]:
-    """Return ``(free_bytes, total_bytes)`` for the filesystem hosting *path*."""
+def drive_usage(
+    path: Path, *, allow_parent_fallback: bool = True,
+) -> tuple[int | None, int | None]:
+    """Return ``(free_bytes, total_bytes)`` for the filesystem hosting *path*.
+
+    When ``allow_parent_fallback`` is False, missing directories fail closed
+    instead of walking up to a parent mount (preventing unmounted secondary
+    drives from reporting the root/system disk's capacity).
+    """
     probe = Path(path).expanduser()
-    while not probe.exists():
-        parent = probe.parent
-        if parent == probe:
+    if not allow_parent_fallback:
+        if not probe.is_dir():
             return None, None
-        probe = parent
+    else:
+        while not probe.exists():
+            parent = probe.parent
+            if parent == probe:
+                return None, None
+            probe = parent
     try:
         usage = shutil.disk_usage(probe)
         return max(0, int(usage.free)), max(0, int(usage.total))

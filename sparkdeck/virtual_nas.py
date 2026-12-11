@@ -50,6 +50,7 @@ from .storage_drives import (
     StorageDriveConfig,
     drive_usage,
     find_drive,
+    is_drive_available,
     validate_drive_id,
 )
 
@@ -837,6 +838,10 @@ class VirtualNAS:
         if target == DEFAULT_DRIVE_ID:
             return Path(self._hub_path_provider()).expanduser().resolve()
         drive = find_drive(self.configured_drives(), target)
+        if not is_drive_available(drive):
+            raise RuntimeError(
+                f"storage drive '{drive.label}' ({drive.id}) is unavailable or unmounted"
+            )
         return drive.hub_path.expanduser().resolve()
 
     async def _await_uncancelable(self, operation: Awaitable[Any]) -> Any:
@@ -2223,16 +2228,38 @@ class VirtualNAS:
 
         Measured at the hub path rather than "/" because the cache commonly
         lives on its own mount; None means the reading is unavailable.
+        Secondary drives fail closed when unmounted rather than walking up to
+        a parent filesystem.
         """
         try:
-            return _local_free_bytes(self._hub(drive_id))
+            target = validate_drive_id(drive_id)
+            if target == DEFAULT_DRIVE_ID:
+                return _local_free_bytes(self._hub(target))
+            drive = find_drive(self.configured_drives(), target)
+            if not is_drive_available(drive):
+                return None
+            free_size, _ = drive_usage(
+                drive.hub_path.expanduser().resolve(),
+                allow_parent_fallback=False,
+            )
+            return free_size
         except (OSError, RuntimeError, LookupError):
             return None
 
     def total_bytes(self, drive_id: str | None = None) -> int | None:
         """Total capacity of the filesystem hosting the requested cache hub."""
         try:
-            _, total = drive_usage(self._hub(drive_id))
+            target = validate_drive_id(drive_id)
+            if target == DEFAULT_DRIVE_ID:
+                _, total = drive_usage(self._hub(target))
+                return total
+            drive = find_drive(self.configured_drives(), target)
+            if not is_drive_available(drive):
+                return None
+            _, total = drive_usage(
+                drive.hub_path.expanduser().resolve(),
+                allow_parent_fallback=False,
+            )
             return total
         except (OSError, RuntimeError, LookupError):
             return None
@@ -2241,6 +2268,17 @@ class VirtualNAS:
         """Inventory every configured drive on this node (path-free)."""
         result: list[dict[str, Any]] = []
         for drive in self.configured_drives():
+            if not is_drive_available(drive):
+                result.append({
+                    "id": drive.id,
+                    "label": drive.label,
+                    "is_primary": drive.is_primary,
+                    "available": False,
+                    "free_size": None,
+                    "total_size": None,
+                    "models": [],
+                })
+                continue
             hub = (
                 self._hub(DEFAULT_DRIVE_ID)
                 if drive.is_primary
@@ -2252,11 +2290,14 @@ class VirtualNAS:
                 drive_label=drive.label,
                 include_external=drive.is_primary,
             )
-            free_size, total_size = drive_usage(hub)
+            free_size, total_size = drive_usage(
+                hub, allow_parent_fallback=drive.is_primary,
+            )
             result.append({
                 "id": drive.id,
                 "label": drive.label,
                 "is_primary": drive.is_primary,
+                "available": True,
                 "free_size": free_size,
                 "total_size": total_size,
                 "models": models,
@@ -2266,6 +2307,8 @@ class VirtualNAS:
     def inventory(self, drive_id: str | None = None) -> list[dict[str, Any]]:
         if drive_id is not None:
             drive = find_drive(self.configured_drives(), drive_id)
+            if not is_drive_available(drive):
+                return []
             hub = (
                 self._hub(DEFAULT_DRIVE_ID)
                 if drive.is_primary
@@ -2293,6 +2336,8 @@ class VirtualNAS:
         aggregated: dict[str, dict[str, Any]] = {}
         order: list[str] = []
         for drive in drives:
+            if not is_drive_available(drive):
+                continue
             hub = (
                 self._hub(DEFAULT_DRIVE_ID)
                 if drive.is_primary
@@ -3035,13 +3080,16 @@ class VirtualNAS:
             record["phase_started_at"] = time.time()
 
     async def cancel_peer_import(
-        self, model_id: str, transfer_id: str,
+        self, model_id: str, transfer_id: str, *, drive_id: str | None = None,
     ) -> dict[str, Any]:
         model_id = validate_model_id(model_id)
         transfer_id = str(transfer_id or "")
         record = self._peer_imports.get(transfer_id)
-        destination = self._model_path(model_id)
         if record is None:
+            # When the in-memory record was already evicted, check the
+            # requested target drive (and fail closed if that drive cannot be
+            # inspected or still holds the repository).
+            destination = self._model_path(model_id, drive_id=drive_id)
             if destination.exists() or destination.is_symlink():
                 raise RuntimeError(
                     "direct transfer rollback cannot be confirmed"
@@ -3313,11 +3361,23 @@ class VirtualNAS:
         source_hub = self._hub(source_drive)
         target_hub = self._hub(target_drive)
         source_repo = self._model_path(model_id, drive_id=source_drive)
+        external_files: dict[str, Path] | None = None
         if (
             not source_repo.is_dir() or source_repo.is_symlink()
             or not _is_complete_repository(source_repo)
         ):
-            raise LookupError("cached source model not found on source drive")
+            # Support copying externally managed ComfyUI bundles from the
+            # primary drive into a SparkDeck-managed cache on another drive.
+            if source_drive == DEFAULT_DRIVE_ID:
+                external_files = _external_comfyui_bundle_files(
+                    self._external_model_roots_provider(), model_id,
+                )
+            if external_files is None:
+                raise LookupError("cached source model not found on source drive")
+            if transfer_mode == "move":
+                raise RuntimeError(
+                    "externally managed ComfyUI bundles can only be copied, not moved"
+                )
         source_inventory = await asyncio.to_thread(self.inventory, source_drive)
         source_model = next(
             (
@@ -3404,7 +3464,7 @@ class VirtualNAS:
         self._reserve_stream(model_id)
         try:
             entries = await asyncio.to_thread(
-                self._whole_model_stream_entries, source_repo, None,
+                self._whole_model_stream_entries, source_repo, external_files,
             )
             await asyncio.to_thread(_validate_file_stream_sources, entries)
             target_hub.mkdir(parents=True, exist_ok=True)
@@ -6134,11 +6194,16 @@ class VirtualNAS:
                 return
             if peer_operation is not None:
                 try:
+                    cancel_peer_path = self._model_agent_path(
+                        job["model_id"], f"peer-imports/{job['id']}",
+                    )
+                    if target_drive != DEFAULT_DRIVE_ID:
+                        cancel_peer_path = (
+                            f"{cancel_peer_path}?{urlencode({'drive_id': target_drive})}"
+                        )
                     confirmation = await self.node_registry.request(
                         job["target_node_id"], "DELETE",
-                        self._model_agent_path(
-                            job["model_id"], f"peer-imports/{job['id']}",
-                        ),
+                        cancel_peer_path,
                         timeout=60,
                     )
                     if not (

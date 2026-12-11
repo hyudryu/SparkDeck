@@ -1840,11 +1840,16 @@ async def agent_virtual_nas_peer_import_status(model_id: str, transfer_id: str, 
 
 
 @app.delete("/api/agent/virtual-nas/models/{model_id:path}/peer-imports/{transfer_id}")
-async def agent_virtual_nas_cancel_peer_import(model_id: str, transfer_id: str, req: Request):
+async def agent_virtual_nas_cancel_peer_import(
+    model_id: str, transfer_id: str, req: Request, drive_id: str | None = None,
+):
     _require_agent(req)
     try:
-        return await manager.virtual_nas.cancel_peer_import(model_id, transfer_id)
-    except LookupError as exc:
+        cancel_kwargs = {"drive_id": drive_id} if drive_id is not None else {}
+        return await manager.virtual_nas.cancel_peer_import(
+            model_id, transfer_id, **cancel_kwargs,
+        )
+    except (LookupError, RuntimeError) as exc:
         raise _storage_error(exc) from exc
 
 

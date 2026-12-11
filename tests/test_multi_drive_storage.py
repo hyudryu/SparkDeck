@@ -770,6 +770,128 @@ class LaunchResolutionAndApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(local_target["drive_id"], "nvme2")
         self.assertTrue(worker_target["eligible"])
 
+    async def test_unmounted_secondary_drive_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            d1 = base / "primary"
+            d2 = base / "mnt_nvme2" / "hf-cache"
+            (d1 / "hub").mkdir(parents=True)
+            (d2 / "hub").mkdir(parents=True)
+            drives = [
+                StorageDriveConfig(id=DEFAULT_DRIVE_ID, label="Primary", path=d1, is_primary=True),
+                StorageDriveConfig(id="nvme2", label="NVMe 2", path=d2, is_primary=False),
+            ]
+            nas = VirtualNAS(
+                base / "data", lambda: d1 / "hub", FakeRegistry(), lambda: True,
+                drives_provider=lambda: drives,
+            )
+            self.assertIsNotNone(nas.free_bytes("nvme2"))
+            # Simulate drive unmount: the secondary cache path vanishes while
+            # its parent mountpoint directory remains on the system disk.
+            import shutil
+            shutil.rmtree(d2)
+            self.assertIsNone(nas.free_bytes("nvme2"))
+            self.assertIsNone(nas.total_bytes("nvme2"))
+            inv = {d["id"]: d for d in nas.drives_inventory()}
+            self.assertFalse(inv["nvme2"]["available"])
+            self.assertIsNone(inv["nvme2"]["free_size"])
+            with self.assertRaisesRegex(RuntimeError, "unavailable or unmounted"):
+                nas._hub("nvme2")
+            # Missing directory must NOT have been recreated on the parent disk.
+            self.assertFalse(d2.exists())
+
+    async def test_remove_drive_rejected_while_active_deployment_mounts_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            d1 = base / "primary"
+            d2 = base / "nvme2"
+            (d1 / "hub").mkdir(parents=True)
+            (d2 / "hub").mkdir(parents=True)
+            mgr = manager_module.Manager.__new__(manager_module.Manager)
+            mgr.lock = asyncio.Lock()
+            mgr.settings = {
+                "hf_cache": str(d1),
+                "storage_drives": [{"id": "nvme2", "label": "NVMe 2", "path": str(d2)}],
+            }
+            mgr.virtual_nas = Mock()
+            mgr.virtual_nas.list_transfers.return_value = {"items": []}
+            mgr.virtual_nas.inventory.return_value = []
+            mgr.list_containers = AsyncMock(return_value=[{
+                "status": "running",
+                "model": "org/model",
+                "mounts": [{"Source": str(d2), "Destination": "/root/.cache/huggingface"}],
+            }])
+            with self.assertRaisesRegex(RuntimeError, "active deployment"):
+                await mgr.remove_local_storage_drive("nvme2")
+
+    async def test_cancel_peer_import_checks_target_drive_when_record_evicted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            nas, hub1, hub2 = VirtualNASMultiDriveTests._make_nas(self, Path(tmp))
+            _create_complete_model(hub2, "org/model", payload=b"on-secondary")
+            # Primary drive does NOT have org/model, secondary DOES.
+            # Evicted record cancellation targeting nvme2 must fail closed.
+            with self.assertRaisesRegex(RuntimeError, "rollback cannot be confirmed"):
+                await nas.cancel_peer_import("org/model", "evicted-tx", drive_id="nvme2")
+            # Primary check succeeds since primary has no copy.
+            ok = await nas.cancel_peer_import("org/model", "evicted-tx", drive_id=DEFAULT_DRIVE_ID)
+            self.assertTrue(ok["rollback_confirmed"])
+
+    def test_public_settings_strips_secondary_drive_paths(self):
+        mgr = manager_module.Manager.__new__(manager_module.Manager)
+        mgr.settings = {
+            "hf_token": "hf_secret",
+            "hf_cache": "/home/user/.cache/huggingface",
+            "storage_drives": [
+                {"id": "nvme2", "label": "NVMe 2", "path": "/mnt/nvme2/hf-cache", "mountpoint": "/mnt/nvme2"},
+            ],
+        }
+        mgr._resolved_hf_token = lambda: "hf_secret"
+        public = mgr.public_settings()
+        self.assertEqual(public["storage_drives"], [{"id": "nvme2", "label": "NVMe 2"}])
+        self.assertNotIn("path", public["storage_drives"][0])
+        self.assertNotIn("mountpoint", public["storage_drives"][0])
+
+    async def test_local_copy_supports_external_comfyui_bundle(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            d1 = base / "drive1"
+            d2 = base / "drive2"
+            (d1 / "hub").mkdir(parents=True)
+            (d2 / "hub").mkdir(parents=True)
+            comfy_root = base / "comfyui-models"
+            # Create a recognized ComfyUI bundle (Comfy-Org/MiniMax-Music-3).
+            bundle_files = {
+                "diffusion_models/minimax_music3_dit_fp16.safetensors": b"dit-weights",
+                "text_encoders/minimax_music3_text_encoder_pruned_int8_convrot.safetensors": b"encoder-weights",
+                "vae/minimax_music3_dav.safetensors": b"vae-weights",
+            }
+            for relative, content in bundle_files.items():
+                path = comfy_root.joinpath(*relative.split("/"))
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(content)
+
+            drives = [
+                StorageDriveConfig(id=DEFAULT_DRIVE_ID, label="Primary", path=d1, is_primary=True),
+                StorageDriveConfig(id="nvme2", label="NVMe 2", path=d2, is_primary=False),
+            ]
+            nas = VirtualNAS(
+                base / "data", lambda: d1 / "hub", FakeRegistry(), lambda: True,
+                external_model_roots_provider=lambda: [comfy_root],
+                drives_provider=lambda: drives,
+            )
+            # Move is rejected for externally managed ComfyUI bundles.
+            with self.assertRaisesRegex(RuntimeError, "only be copied"):
+                await nas.copy_model_between_drives(
+                    "Comfy-Org/MiniMax-Music-3", DEFAULT_DRIVE_ID, "nvme2", mode="move",
+                )
+            # Copy succeeds and places a managed copy on nvme2.
+            res = await nas.copy_model_between_drives(
+                "Comfy-Org/MiniMax-Music-3", DEFAULT_DRIVE_ID, "nvme2", mode="copy",
+            )
+            self.assertTrue(res["ok"])
+            nvme2_models = [m["model_id"] for m in nas.inventory("nvme2")]
+            self.assertIn("Comfy-Org/MiniMax-Music-3", nvme2_models)
+
 
 if __name__ == "__main__":
     unittest.main()

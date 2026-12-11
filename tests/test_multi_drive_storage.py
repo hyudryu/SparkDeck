@@ -993,6 +993,61 @@ class LaunchResolutionAndApiTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotEqual(ep_default, ep_nvme2)
             self.assertEqual(ep_default, ep_alias)
 
+    async def test_gguf_deployment_preparation_plans_and_distributes_to_secondary_drive(self):
+        from sparkdeck.service import SparkDeckService
+
+        svc = SparkDeckService.__new__(SparkDeckService)
+        svc.manager = Mock()
+        svc.manager.model_cache_inventory = AsyncMock(return_value=[{
+            "id": "local",
+            "name": "Controller",
+            "online": True,
+            "virtual_nas_download_capable": True,
+            "multi_drive_capable": True,
+            # Primary is full; secondary has plenty of room.
+            "cache_free_size": 100,
+            "free_size": 100,
+            "total_size": 10**11,
+            "models": [],
+            "drives": [
+                {
+                    "id": DEFAULT_DRIVE_ID, "label": "Primary", "is_primary": True,
+                    "free_size": 100, "total_size": 10**11, "models": [],
+                },
+                {
+                    "id": "nvme2", "label": "NVMe 2", "is_primary": False,
+                    "free_size": 50 * 1024**3, "total_size": 100 * 1024**3, "models": [],
+                },
+            ],
+        }])
+        svc.manager.cluster_nodes = AsyncMock(return_value=[{
+            "id": "local", "name": "Controller", "online": True,
+        }])
+        svc.manager.node_has_model_files = AsyncMock(return_value=False)
+        svc._resolved_model_revision = AsyncMock(return_value=RESOLVED_REV)
+        svc._selected_files_size = AsyncMock(return_value=10 * 1024**3)
+        svc._distribute_gguf_artifact = AsyncMock()
+
+        # Without explicit target_drive_ids, preflight auto-recommends nvme2.
+        plan = await svc._llama_preparation_plan(
+            "org/gguf", "main", ["model-Q4_K_M.gguf"], ["local"],
+        )
+        self.assertTrue(plan["eligible"])
+        self.assertEqual(plan["targets"][0]["drive_id"], "nvme2")
+        self.assertEqual(len(plan["targets"][0]["drives"]), 2)
+        self.assertFalse(plan["targets"][0]["drives"][0]["download_eligible"])
+        self.assertTrue(plan["targets"][0]["drives"][1]["download_eligible"])
+
+        # Prepare threads target_drive_ids through _distribute_gguf_artifact.
+        await svc._prepare_llama_files(
+            {"settings": {}}, "org/gguf", "main", ["model-Q4_K_M.gguf"], ["local"],
+            target_drive_ids={"local": "nvme2"},
+        )
+        svc._distribute_gguf_artifact.assert_awaited_once_with(
+            "org/gguf", RESOLVED_REV, ["model-Q4_K_M.gguf"], ["local"], None, "main",
+            target_drive_ids={"local": "nvme2"},
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

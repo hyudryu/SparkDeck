@@ -3181,6 +3181,7 @@ class SparkDeckService:
     async def distribute_gguf_pull(
         self, repository: str, artifact: str, revision: str,
         node_ids: list[str], download_node_id: str | None = None,
+        *, target_drive_ids: dict[str, str] | None = None,
     ) -> dict:
         """Pull one GGUF artifact: seed it from the Hub, fan out file-scoped.
 
@@ -3190,9 +3191,14 @@ class SparkDeckService:
         """
         files = self.public_gguf_pull_files(repository, artifact)
         resolved_revision = await self._resolved_model_revision(repository, revision)
+        dist_kwargs = (
+            {"target_drive_ids": target_drive_ids}
+            if target_drive_ids else {}
+        )
         await self._distribute_gguf_artifact(
             repository, resolved_revision, files,
             node_ids, download_node_id, revision,
+            **dist_kwargs,
         )
         return {
             "model_id": repository, "artifact": artifact, "files": files,
@@ -3431,6 +3437,7 @@ class SparkDeckService:
         self, repository: str, resolved_revision: str, selected_files: list[str],
         home_node_ids: list[str], download_node_id: str | None,
         requested_revision: str,
+        *, target_drive_ids: dict[str, str] | None = None,
     ) -> None:
         """Place the selected GGUF files on every home node with one Hub pull.
 
@@ -3442,6 +3449,9 @@ class SparkDeckService:
         selective snapshots are not complete revisions, and targets may
         already cache the same repository under another quantization.
         """
+        from .storage_drives import DEFAULT_DRIVE_ID, validate_drive_id
+        from .virtual_nas import VIRTUAL_NAS_MULTI_DRIVE_CAPABILITY
+
         await self.manager.selected_cluster_nodes(home_node_ids)
         if download_node_id is not None and download_node_id not in home_node_ids:
             raise ValueError("download_node_id must be one of the selected nodes")
@@ -3449,6 +3459,16 @@ class SparkDeckService:
             raise RuntimeError(
                 "Virtual NAS is required to distribute GGUF artifacts between nodes"
             )
+        normalized_drives = {
+            str(k): validate_drive_id(v)
+            for k, v in (target_drive_ids or {}).items()
+            if k and v
+        }
+
+        def drive_for(nid: str) -> str | None:
+            chosen = normalized_drives.get(nid)
+            return chosen if chosen and chosen != DEFAULT_DRIVE_ID else None
+
         # Validate the whole set before any Hub download starts so a mixed
         # cluster fails fast instead of after creating partial side effects.
         unsupported = [
@@ -3461,11 +3481,27 @@ class SparkDeckService:
                 "node(s) do not support selective model file transfers; "
                 "update their SparkDeck agent: " + ", ".join(unsupported)
             )
+        unsupported_drives = [
+            node_id for node_id in home_node_ids
+            if node_id != LOCAL_NODE_ID
+            and drive_for(node_id) is not None
+            and not await self.manager.node_supports_capability(
+                node_id, VIRTUAL_NAS_MULTI_DRIVE_CAPABILITY,
+            )
+        ]
+        if unsupported_drives:
+            raise RuntimeError(
+                "node(s) do not support secondary storage drives; "
+                "update their SparkDeck agent: " + ", ".join(unsupported_drives)
+            )
         complete: dict[str, bool] = {}
         for node_id in home_node_ids:
             try:
+                node_drive = drive_for(node_id)
+                check_kwargs = {"drive_id": node_drive} if node_drive else {}
                 complete[node_id] = await self.manager.node_has_model_files(
                     node_id, repository, resolved_revision, selected_files,
+                    **check_kwargs,
                 )
             except Exception:
                 # A node that cannot answer the presence check (for example a
@@ -3479,10 +3515,18 @@ class SparkDeckService:
         sources = [node_id for node_id in home_node_ids if complete[node_id]]
         if sources:
             source = download_node_id if download_node_id in sources else sources[0]
+            src_drive = drive_for(source)
             for node_id in targets:
+                tx_kwargs: dict[str, Any] = {}
+                if src_drive:
+                    tx_kwargs["source_drive_id"] = src_drive
+                dst_drive = drive_for(node_id)
+                if dst_drive:
+                    tx_kwargs["target_drive_id"] = dst_drive
                 await self.manager.node_transfer_model_files(
                     source, node_id, repository, resolved_revision,
                     selected_files, requested_revision,
+                    **tx_kwargs,
                 )
             return
         candidates = [download_node_id] if download_node_id else [
@@ -3491,10 +3535,13 @@ class SparkDeckService:
         ]
         failures: list[str] = []
         for candidate in candidates:
+            cand_drive = drive_for(candidate)
+            dl_kwargs = {"drive_id": cand_drive} if cand_drive else {}
             try:
                 await self.manager.node_download_model_files(
                     candidate, repository, resolved_revision, selected_files,
                     requested_revision,
+                    **dl_kwargs,
                 )
             except Exception as exc:
                 failures.append(f"{candidate}: {exc}")
@@ -3502,9 +3549,16 @@ class SparkDeckService:
             for node_id in targets:
                 if node_id == candidate:
                     continue
+                tx_kwargs = {}
+                if cand_drive:
+                    tx_kwargs["source_drive_id"] = cand_drive
+                dst_drive = drive_for(node_id)
+                if dst_drive:
+                    tx_kwargs["target_drive_id"] = dst_drive
                 await self.manager.node_transfer_model_files(
                     candidate, node_id, repository, resolved_revision,
                     selected_files, requested_revision,
+                    **tx_kwargs,
                 )
             return
         raise RuntimeError(
@@ -6594,15 +6648,23 @@ class SparkDeckService:
     async def _llama_preparation_plan(
         self, model: str, revision: str, files: list[str],
         node_ids: list[str],
+        *, target_drive_ids: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """Plan selective GGUF preparation for one llama.cpp bookmark.
 
-        Readiness is per-file: a node is ready when its cache already holds
+        Readiness is per-file: a node is ready when any configured drive holds
         every selected file of the resolved revision (including snapshots the
         selective downloader marked as deliberately partial). Capacity is
-        estimated from the selected files' Hub sizes so undersized nodes are
-        disabled with per-node reasons instead of failing after confirmation.
+        estimated per drive from the selected files' Hub sizes so undersized
+        drives are flagged and secondary drives with room can be selected.
         """
+        from .storage_drives import DEFAULT_DRIVE_ID, DEFAULT_DRIVE_LABEL, validate_drive_id
+
+        requested_drives = {
+            str(k): validate_drive_id(v)
+            for k, v in (target_drive_ids or {}).items()
+            if k and v
+        }
         resolved = await self._resolved_model_revision(model, revision)
         required_bytes = await self._selected_files_size(model, resolved, files)
         inventory = {
@@ -6621,45 +6683,50 @@ class SparkDeckService:
         presence = getattr(self.manager, "node_has_model_files", None)
         presence_available = callable(presence)
 
-        async def check_presence(node_id: str) -> bool | None:
+        def drives_for_node(node_id: str) -> list[dict[str, Any]]:
+            entry = inventory.get(node_id) or {}
+            raw = entry.get("drives")
+            if isinstance(raw, list) and raw:
+                return [dict(d) for d in raw if isinstance(d, dict)]
+            return [{
+                "id": DEFAULT_DRIVE_ID,
+                "label": DEFAULT_DRIVE_LABEL,
+                "is_primary": True,
+                "free_size": entry.get("cache_free_size"),
+                "total_size": entry.get("total_size"),
+                "models": list(entry.get("models") or []),
+            }]
+
+        node_drive_lists = {node_id: drives_for_node(node_id) for node_id in node_ids}
+
+        async def check_drive_presence(node_id: str, d_id: str) -> bool | None:
             node = nodes.get(node_id)
             if not presence_available or node is None or node.get("online") is False:
                 return None
             try:
+                if d_id != DEFAULT_DRIVE_ID:
+                    return bool(await presence(node_id, model, resolved, files, drive_id=d_id))
                 return bool(await presence(node_id, model, resolved, files))
             except Exception:
                 return None
 
-        presence_results = await asyncio.gather(
-            *(check_presence(node_id) for node_id in node_ids),
+        check_keys: list[tuple[str, str]] = [
+            (node_id, validate_drive_id(d.get("id")))
+            for node_id in node_ids
+            for d in node_drive_lists[node_id]
+        ]
+        raw_checks = await asyncio.gather(
+            *(check_drive_presence(nid, did) for nid, did in check_keys),
             return_exceptions=True,
         )
+        presence_by_drive: dict[tuple[str, str], bool | None] = {}
+        for key, res in zip(check_keys, raw_checks):
+            presence_by_drive[key] = res if isinstance(res, bool) else None
 
         targets: list[dict[str, Any]] = []
-        for index, node_id in enumerate(node_ids):
+        for node_id in node_ids:
             node = nodes.get(node_id)
             entry = inventory.get(node_id) or {}
-            model_entry = next((
-                item for item in entry.get("models") or []
-                if isinstance(item, dict) and item.get("model_id") == model
-            ), None)
-            raw_presence = presence_results[index]
-            has_weights: bool = (
-                raw_presence
-                if isinstance(raw_presence, bool)
-                else False
-            )
-            if raw_presence is None:
-                # A successful answer is authoritative even when it reports
-                # files missing; the inventory fallback applies only when the
-                # per-file check raised or was unavailable. A complete
-                # snapshot of the resolved revision certainly contains the
-                # selected files.
-                has_weights = bool(
-                    model_entry
-                    and not model_entry.get("partial")
-                    and resolved in (model_entry.get("revisions") or [])
-                )
             if node is None:
                 # An unknown, removed, or mistyped node ID must never look
                 # downloadable; preparation would fail on it later anyway.
@@ -6688,41 +6755,151 @@ class SparkDeckService:
             capable = node_id == "local" or bool(
                 entry.get("virtual_nas_download_capable", True)
             )
-            free_bytes = entry.get("cache_free_size")
+            multi_capable = node_id == "local" or bool(
+                entry.get("multi_drive_capable", False)
+            )
+            node_drives = node_drive_lists[node_id]
+            drive_presence: dict[str, bool] = {}
+            for drive in node_drives:
+                d_id = validate_drive_id(drive.get("id"))
+                d_models = list(drive.get("models") or [])
+                d_model_entry = next((
+                    item for item in d_models
+                    if isinstance(item, dict) and item.get("model_id") == model
+                ), None)
+                raw_p = presence_by_drive.get((node_id, d_id))
+                if isinstance(raw_p, bool):
+                    drive_presence[d_id] = raw_p
+                else:
+                    # A successful answer is authoritative even when it reports
+                    # files missing; the inventory fallback applies only when
+                    # the per-file check raised or was unavailable.
+                    drive_presence[d_id] = bool(
+                        d_model_entry
+                        and not d_model_entry.get("partial")
+                        and resolved in (d_model_entry.get("revisions") or [])
+                    )
+            has_weights = any(drive_presence.values())
             required_free = (
                 download_required_free_bytes(required_bytes, 0)
                 if required_bytes is not None and not has_weights
                 else None
             )
-            capacity_reason = None
-            if (
-                not has_weights
-                and required_free is not None
-                and free_bytes is not None
-                and model_entry is None
-                and free_bytes < required_free
-            ):
-                # Hard-gate only cache-empty nodes, where nothing is reusable
-                # and the estimate is exact. Partial caches resume from local
-                # blobs the whole-set estimate cannot credit, so those defer
-                # to the exact per-node check at prepare time.
-                capacity_reason = (
-                    "Not enough free cache space for the GGUF download"
+
+            drive_options: list[dict[str, Any]] = []
+            for drive in node_drives:
+                d_id = validate_drive_id(drive.get("id"))
+                d_label = str(
+                    drive.get("label")
+                    or (DEFAULT_DRIVE_LABEL if d_id == DEFAULT_DRIVE_ID else d_id)
                 )
-            download_eligible = online and capable and capacity_reason is None
-            download_reason = (
-                None if download_eligible
-                else "Node is offline" if not online
-                else "Node must be updated before downloading from Hugging Face"
-                if not capable
-                else capacity_reason
-            )
+                d_is_primary = bool(drive.get("is_primary", d_id == DEFAULT_DRIVE_ID))
+                d_models = list(drive.get("models") or [])
+                d_model_entry = next((
+                    item for item in d_models
+                    if isinstance(item, dict) and item.get("model_id") == model
+                ), None)
+                d_free = (
+                    entry.get("cache_free_size")
+                    if d_is_primary and drive.get("free_size") is None
+                    else drive.get("free_size")
+                )
+                if d_is_primary and entry.get("cache_free_size") is None and "cache_free_size" in entry:
+                    d_free = None
+                d_has_weights = drive_presence.get(d_id, False)
+                d_multi_ok = d_id == DEFAULT_DRIVE_ID or multi_capable
+                d_available = drive.get("available") is not False
+                d_capacity_reason = None
+                if not d_available:
+                    d_capacity_reason = "Storage drive is unavailable or unmounted"
+                elif not d_is_primary and d_free is None:
+                    d_capacity_reason = "Free cache capacity is unavailable"
+                elif (
+                    not has_weights
+                    and required_free is not None
+                    and d_free is not None
+                    and d_model_entry is None
+                    and d_free < required_free
+                ):
+                    d_capacity_reason = (
+                        "Not enough free cache space for the GGUF download"
+                    )
+                d_dl_ok = (
+                    online and capable and d_multi_ok
+                    and d_capacity_reason is None
+                )
+                d_dl_reason = (
+                    None if d_dl_ok
+                    else "Node is offline" if not online
+                    else "Node must be updated before downloading from Hugging Face"
+                    if not capable
+                    else "Node must be updated before downloading to a secondary drive"
+                    if not d_multi_ok
+                    else d_capacity_reason
+                )
+                drive_options.append({
+                    "id": d_id,
+                    "label": d_label,
+                    "is_primary": d_is_primary,
+                    "free_bytes": d_free,
+                    "total_bytes": drive.get("total_size"),
+                    "has_required_weights": d_has_weights,
+                    "has_model_cache": d_model_entry is not None,
+                    "has_partial_model_cache": bool(
+                        d_model_entry
+                        and (d_model_entry.get("partial") or d_model_entry.get("has_partial_download"))
+                    ),
+                    "eligible": False,
+                    "reason": None,
+                    "download_eligible": d_dl_ok,
+                    "download_reason": d_dl_reason,
+                    "download_required_free_bytes": required_free,
+                    "transfer_after_download_eligible": False,
+                    "transfer_after_download_reason": None,
+                })
+
+            explicit_drive_id = requested_drives.get(str(node_id))
+            if explicit_drive_id is not None:
+                selected_drive = next(
+                    (d for d in drive_options if d["id"] == explicit_drive_id),
+                    None,
+                )
+                if selected_drive is None:
+                    raise LookupError(
+                        f"storage drive '{explicit_drive_id}' not found on node '{node_id}'"
+                    )
+            else:
+                primary_opt = drive_options[0]
+                ready_drive = next(
+                    (d for d in drive_options if d["has_required_weights"]),
+                    None,
+                )
+                if len(drive_options) == 1:
+                    selected_drive = primary_opt
+                elif ready_drive is not None:
+                    selected_drive = ready_drive
+                elif primary_opt["download_eligible"]:
+                    selected_drive = primary_opt
+                else:
+                    fit_candidates = [
+                        d for d in drive_options[1:] if d["download_eligible"]
+                    ]
+                    if fit_candidates:
+                        fit_candidates.sort(key=lambda d: -(d.get("free_bytes") or 0))
+                        selected_drive = fit_candidates[0]
+                    else:
+                        selected_drive = primary_opt
+
             targets.append({
                 "node_id": node_id,
                 "node_name": str(node.get("name") or node_id),
+                "drive_id": selected_drive["id"],
+                "drive_label": selected_drive["label"],
+                "recommended_drive_id": selected_drive["id"],
+                "drives": drive_options,
                 "eligible": False,
                 "reason": None,
-                "free_bytes": free_bytes,
+                "free_bytes": selected_drive["free_bytes"],
                 "required_free_bytes": required_free,
                 "active_job_id": None,
                 "active_job_status": None,
@@ -6730,9 +6907,9 @@ class SparkDeckService:
                 "has_preparation_conflict": False,
                 "preparation_conflict_reason": None,
                 "has_required_weights": has_weights,
-                "has_model_cache": model_entry is not None,
-                "download_eligible": download_eligible,
-                "download_reason": download_reason,
+                "has_model_cache": selected_drive["has_model_cache"],
+                "download_eligible": selected_drive["download_eligible"],
+                "download_reason": selected_drive["download_reason"],
                 "transfer_after_download_eligible": False,
                 "transfer_after_download_reason": None,
                 "transfer_after_download_required_free_bytes": None,
@@ -6770,6 +6947,7 @@ class SparkDeckService:
         self, deployment: dict[str, Any], model: str, revision: str,
         files: list[str], node_ids: list[str],
         download_node_id: str | None = None,
+        *, target_drive_ids: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """Place the selected GGUF files on every selected node.
 
@@ -6778,14 +6956,43 @@ class SparkDeckService:
         streams, so duplicate Hub bandwidth is never paid for the same
         artifact.
         """
+        from .storage_drives import DEFAULT_DRIVE_ID, validate_drive_id
+
         resolved = await self._resolved_model_revision(model, revision)
         seed = download_node_id or _optional_string(
             (deployment.get("settings") or {}).get("download_node_id")
         )
+        initial_plan = await self._llama_preparation_plan(
+            model, revision, files, node_ids,
+            target_drive_ids=target_drive_ids,
+        )
+        if not initial_plan.get("eligible"):
+            raise RuntimeError(
+                str(initial_plan.get("reason") or "selected nodes are not eligible")
+            )
+        resolved_drive_map: dict[str, str] = {}
+        for item in initial_plan.get("targets") or []:
+            nid = item.get("node_id")
+            did = item.get("drive_id")
+            if nid in node_ids and did:
+                resolved_drive_map[str(nid)] = validate_drive_id(did)
+        if target_drive_ids:
+            for nid, did in target_drive_ids.items():
+                if nid in node_ids and did:
+                    resolved_drive_map[str(nid)] = validate_drive_id(did)
+        dist_kwargs = (
+            {"target_drive_ids": resolved_drive_map}
+            if any(v != DEFAULT_DRIVE_ID for v in resolved_drive_map.values())
+            else {}
+        )
         await self._distribute_gguf_artifact(
             model, resolved, files, node_ids, seed, revision,
+            **dist_kwargs,
         )
-        plan = await self._llama_preparation_plan(model, revision, files, node_ids)
+        plan = await self._llama_preparation_plan(
+            model, revision, files, node_ids,
+            target_drive_ids=resolved_drive_map or target_drive_ids,
+        )
         return {"workflow_id": None, "job_ids": [], "jobs": [], "plan": plan}
 
     async def _persist_prepared_revision(
@@ -6831,6 +7038,7 @@ class SparkDeckService:
 
     async def deployment_preparation_preflight(
         self, deployment_id: str, node_ids: list[str],
+        target_drive_ids: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """Plan per-node weight preparation for a saved or promoted launch."""
         deployment, model, revision = await self._preparable_deployment_model(
@@ -6843,7 +7051,10 @@ class SparkDeckService:
             return path_plan
         files = self._llama_selective_artifact(deployment, model)
         if files is not None:
-            return await self._llama_preparation_plan(model, revision, files, node_ids)
+            return await self._llama_preparation_plan(
+                model, revision, files, node_ids,
+                target_drive_ids=target_drive_ids,
+            )
         if deployment.get("runtime") == RuntimeKind.STRATA.value:
             # Strata downloads its own pinned checkpoint into the container's
             # data volume on first start, so the cluster cache never holds the
@@ -6866,13 +7077,18 @@ class SparkDeckService:
                 "transfer_target_node_ids": [], "reason": None,
                 "staging_reserve_bytes": 0,
             }
+        drive_kwargs = (
+            {"target_drive_ids": target_drive_ids}
+            if target_drive_ids is not None else {}
+        )
         return await self.manager.recipe_model_preparation_preflight(
-            model, revision, node_ids,
+            model, revision, node_ids, **drive_kwargs,
         )
 
     async def deployment_prepare(
         self, deployment_id: str, node_ids: list[str],
         download_node_id: str | None = None,
+        target_drive_ids: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """Queue Virtual NAS preparation for a saved or promoted launch."""
         deployment, model, revision = await self._preparable_deployment_model(
@@ -6899,10 +7115,16 @@ class SparkDeckService:
         if files is not None:
             result = await self._prepare_llama_files(
                 deployment, model, revision, files, node_ids, download_node_id,
+                target_drive_ids=target_drive_ids,
             )
         else:
+            prep_kwargs: dict[str, Any] = {}
+            if download_node_id is not None:
+                prep_kwargs["download_node_id"] = download_node_id
+            if target_drive_ids is not None:
+                prep_kwargs["target_drive_ids"] = target_drive_ids
             result = await self.manager.queue_recipe_model_preparation(
-                model, revision, node_ids,
+                model, revision, node_ids, **prep_kwargs,
             )
         await self._persist_prepared_revision(deployment_id, result.get("plan"))
         return result

@@ -1041,4 +1041,165 @@ describe('StoragePage', () => {
       expect.objectContaining({ method: 'DELETE' }),
     ))
   })
+
+  it('supports drag-and-drop fast local copy and move between two drives on the same machine', async () => {
+    const multiDriveStorage: StorageState = {
+      enabled: true,
+      jobs: [],
+      instructions: [],
+      nodes: [{
+        id: 'node-multi',
+        name: 'Dual NVMe Spark',
+        online: true,
+        multi_drive_capable: true,
+        total_size: 4_000_000_000,
+        free_size: 2_000_000_000,
+        models: [{ model_id: 'org/fast-model', size_bytes: 1_000_000_000, drive_id: 'default', drive_label: 'Primary' }],
+        drives: [
+          {
+            id: 'default',
+            label: 'Primary',
+            is_primary: true,
+            total_size: 2_000_000_000,
+            free_size: 1_000_000_000,
+            models: [{ model_id: 'org/fast-model', size_bytes: 1_000_000_000, drive_id: 'default', drive_label: 'Primary' }],
+          },
+          {
+            id: 'nvme2',
+            label: 'NVMe 2',
+            is_primary: false,
+            total_size: 2_000_000_000,
+            free_size: 2_000_000_000,
+            models: [],
+          },
+        ],
+      }],
+    }
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (input, init) => {
+      if (String(input).endsWith('/api/v1/storage/transfers') && init?.method === 'POST') {
+        return json({ job_ids: ['local-1'], jobs: [] }, 202)
+      }
+      return json(multiDriveStorage)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    render(<StoragePage />)
+
+    const drive1 = await screen.findByRole('region', { name: 'Storage on Dual NVMe Spark — Primary' })
+    const drive2 = screen.getByRole('region', { name: 'Storage on Dual NVMe Spark — NVMe 2' })
+    const draggable = within(drive1).getByRole('listitem', { name: 'Transfer org/fast-model from Dual NVMe Spark (Primary)' })
+
+    // Default drag-and-drop copies locally between drives on the same machine.
+    const dataTransfer = { effectAllowed: '', dropEffect: '', setData: vi.fn() }
+    fireEvent.dragStart(draggable, { dataTransfer })
+    fireEvent.dragEnter(drive2, { dataTransfer })
+    fireEvent.drop(drive2, { dataTransfer })
+
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(
+      '/api/v1/storage/transfers',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({
+          model_id: 'org/fast-model',
+          source_node_id: 'node-multi',
+          source_drive_id: 'default',
+          targets: [{ node_id: 'node-multi', drive_id: 'nvme2' }],
+        }),
+      }),
+    ))
+
+    // Switching drag mode to Move sends mode: 'move'.
+    await user.click(screen.getByRole('button', { name: 'Move' }))
+    fireEvent.dragStart(draggable, { dataTransfer })
+    fireEvent.dragEnter(drive2, { dataTransfer })
+    fireEvent.drop(drive2, { dataTransfer })
+
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(
+      '/api/v1/storage/transfers',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({
+          model_id: 'org/fast-model',
+          source_node_id: 'node-multi',
+          source_drive_id: 'default',
+          targets: [{ node_id: 'node-multi', drive_id: 'nvme2' }],
+          mode: 'move',
+        }),
+      }),
+    ))
+  })
+
+  it('pulls weights from Hugging Face to a specific drive and manages disks in the modal', async () => {
+    const multiDriveStorage: StorageState = {
+      enabled: true,
+      jobs: [],
+      instructions: [],
+      nodes: [{
+        id: 'node-multi',
+        name: 'Dual NVMe Spark',
+        online: true,
+        multi_drive_capable: true,
+        models: [],
+        drives: [
+          { id: 'default', label: 'Primary', is_primary: true, free_size: 500_000_000, models: [] },
+          { id: 'nvme2', label: 'NVMe 2', is_primary: false, free_size: 4_000_000_000, models: [] },
+        ],
+      }],
+    }
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (input, init) => {
+      const url = String(input)
+      if (url.endsWith('/api/v1/storage/nodes/node-multi/models/org%2Fnew-model/download') && init?.method === 'POST') {
+        return json({ job_ids: ['pull-1'], jobs: [] }, 202)
+      }
+      if (url.endsWith('/api/v1/storage/nodes/node-multi/disks')) {
+        return json({
+          node_id: 'node-multi',
+          drives: [{ id: 'default', label: 'Primary', path: '/hf', is_primary: true, free_size: 500_000_000, total_size: 1_000_000_000 }],
+          disks: [{
+            mountpoint: '/mnt/nvme3',
+            device: '/dev/nvme2n1',
+            fstype: 'ext4',
+            label: 'nvme3',
+            total_bytes: 2_000_000_000,
+            free_bytes: 1_900_000_000,
+            used_bytes: 100_000_000,
+            suggested_cache_path: '/mnt/nvme3/sparkdeck-hf-cache',
+            configured_drive_ids: [],
+          }],
+        })
+      }
+      if (url.endsWith('/api/v1/storage/nodes/node-multi/drives') && init?.method === 'POST') {
+        return json({ ok: true, drives: [] }, 201)
+      }
+      return json(multiDriveStorage)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    render(<StoragePage />)
+
+    const pullForm = await screen.findByRole('form', { name: 'Pull model weights to drive' })
+    await user.type(within(pullForm).getByLabelText('Hugging Face model ID'), 'org/new-model')
+    await user.selectOptions(within(pullForm).getByLabelText('Target drive'), 'nvme2')
+    await user.click(within(pullForm).getByRole('button', { name: /Pull weights/i }))
+
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(
+      '/api/v1/storage/nodes/node-multi/models/org%2Fnew-model/download',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({ revision: 'main', drive_id: 'nvme2', allow_fresh: true }),
+      }),
+    ))
+
+    await user.click(screen.getByRole('button', { name: 'Manage drives on Dual NVMe Spark' }))
+    const modal = await screen.findByRole('dialog', { name: 'Manage drives on Dual NVMe Spark' })
+    await user.click(within(modal).getByRole('button', { name: /Add disk/i }))
+
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(
+      '/api/v1/storage/nodes/node-multi/drives',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({ label: 'nvme3', path: '/mnt/nvme3/sparkdeck-hf-cache' }),
+      }),
+    ))
+  })
 })

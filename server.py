@@ -1379,12 +1379,59 @@ async def agent_local_path(path: str, req: Request):
         raise HTTPException(400, str(exc)[:500]) from exc
 
 
+@app.get("/api/agent/storage/disks")
+async def agent_storage_disks(req: Request):
+    _require_agent(req)
+    disks, drives = await asyncio.gather(
+        asyncio.to_thread(manager.local_discover_disks),
+        asyncio.to_thread(manager.local_storage_drives),
+    )
+    return {"disks": disks, "drives": drives}
+
+
+@app.get("/api/agent/storage/drives")
+async def agent_storage_drives(req: Request):
+    _require_agent(req)
+    return {"drives": await asyncio.to_thread(manager.local_storage_drives)}
+
+
+@app.post("/api/agent/storage/drives", status_code=201)
+async def agent_add_storage_drive(req: Request):
+    _require_agent(req)
+    try:
+        body = await req.json()
+        if not isinstance(body, dict) or set(body) - {"label", "path", "id"}:
+            raise ValueError("request may contain only label, path, and optional id")
+        return await manager.add_local_storage_drive(
+            label=body.get("label"),
+            path=body.get("path"),
+            drive_id=body.get("id"),
+        )
+    except json.JSONDecodeError as exc:
+        raise HTTPException(400, "request body is not valid JSON") from exc
+    except (ValueError, LookupError, RuntimeError, FileExistsError) as exc:
+        raise _storage_error(exc) from exc
+
+
+@app.delete("/api/agent/storage/drives/{drive_id}")
+async def agent_remove_storage_drive(drive_id: str, req: Request):
+    _require_agent(req)
+    try:
+        return await manager.remove_local_storage_drive(drive_id)
+    except (ValueError, LookupError, RuntimeError) as exc:
+        raise _storage_error(exc) from exc
+
+
 @app.get("/api/agent/virtual-nas/inventory")
 async def agent_virtual_nas_inventory(req: Request):
     _require_agent(req)
     models = await asyncio.to_thread(manager.virtual_nas.inventory)
     free_size = await asyncio.to_thread(manager.virtual_nas.free_bytes)
-    return _public_storage_payload({"models": models, "free_size": free_size})
+    payload: dict[str, Any] = {"models": models, "free_size": free_size}
+    drives_fn = getattr(manager.virtual_nas, "drives_inventory", None)
+    if callable(drives_fn):
+        payload["drives"] = await asyncio.to_thread(drives_fn)
+    return _public_storage_payload(payload)
 
 
 @app.post("/api/agent/virtual-nas/models/{model_id:path}/files/check")
@@ -1392,8 +1439,8 @@ async def agent_virtual_nas_files_check(model_id: str, req: Request):
     _require_agent(req)
     try:
         body = await req.json()
-        if not isinstance(body, dict) or set(body) - {"revision", "files"}:
-            raise ValueError("request may contain only revision and files")
+        if not isinstance(body, dict) or set(body) - {"revision", "files", "drive_id"}:
+            raise ValueError("request may contain only revision, files, and drive_id")
         revision = body.get("revision")
         if not isinstance(revision, str) or not revision.strip():
             raise ValueError("revision must be a non-empty string")
@@ -1404,9 +1451,13 @@ async def agent_virtual_nas_files_check(model_id: str, req: Request):
             or any(not isinstance(item, str) or not item.strip() for item in files)
         ):
             raise ValueError("files must contain at least one repository file")
+        drive_id = body.get("drive_id")
+        if drive_id is not None and not isinstance(drive_id, str):
+            raise ValueError("drive_id must be a string")
+        check_kwargs = {"drive_id": drive_id} if drive_id is not None else {}
         result = await asyncio.to_thread(
             manager.virtual_nas.has_model_files,
-            model_id, revision.strip(), files,
+            model_id, revision.strip(), files, **check_kwargs,
         )
         return _public_storage_payload(result)
     except json.JSONDecodeError as exc:
@@ -1423,18 +1474,21 @@ async def agent_virtual_nas_download(model_id: str, req: Request):
         if not isinstance(body, dict) or set(body) - {
             "revision", "requested_revision", "hf_token",
             "download_cache_baseline_bytes", "files", "operation_id",
-            "max_download_bandwidth_mbps", "cluster_bandwidth_mbps",
+            "max_download_bandwidth_mbps", "cluster_bandwidth_mbps", "drive_id",
         }:
             raise ValueError(
                 "request may contain only revision, requested_revision, hf_token, "
                 "download_cache_baseline_bytes, files, operation_id, "
-                "max_download_bandwidth_mbps, and cluster_bandwidth_mbps"
+                "max_download_bandwidth_mbps, cluster_bandwidth_mbps, and drive_id"
             )
         revision = body.get("revision")
         requested_revision = body.get("requested_revision")
         token = body.get("hf_token")
         files = body.get("files")
         operation_id = body.get("operation_id")
+        drive_id = body.get("drive_id")
+        if drive_id is not None and not isinstance(drive_id, str):
+            raise ValueError("drive_id must be a string")
         bandwidth_mbps: float | None = None
         if "max_download_bandwidth_mbps" in body:
             try:
@@ -1485,6 +1539,8 @@ async def agent_virtual_nas_download(model_id: str, req: Request):
             )
             if cluster_bandwidth_mbps is not None:
                 bandwidth_kwargs["cluster_bandwidth_mbps"] = cluster_bandwidth_mbps
+            if drive_id is not None:
+                bandwidth_kwargs["drive_id"] = drive_id
             result = await manager.virtual_nas.download_model_files_checked(
                 model_id, revision or "main",
                 [item.strip() for item in files],
@@ -1504,6 +1560,8 @@ async def agent_virtual_nas_download(model_id: str, req: Request):
             operation_kwargs["bandwidth_mbps"] = bandwidth_mbps
         if cluster_bandwidth_mbps is not None:
             operation_kwargs["cluster_bandwidth_mbps"] = cluster_bandwidth_mbps
+        if drive_id is not None:
+            operation_kwargs["drive_id"] = drive_id
         result = await manager.virtual_nas.download_model_checked(*download_args, **operation_kwargs)
         return _public_storage_payload(result)
     except TransferCanceled:
@@ -1541,11 +1599,13 @@ async def agent_virtual_nas_files_size(
     model_id: str,
     revision: str,
     files: list[str] = Query(min_length=1),
+    drive_id: str | None = None,
 ):
     _require_agent(req)
+    size_kwargs = {"drive_id": drive_id} if drive_id is not None else {}
     result = await asyncio.to_thread(
         manager.virtual_nas.estimate_model_files_bytes,
-        model_id, revision, files,
+        model_id, revision, files, **size_kwargs,
     )
     return _public_storage_payload(result)
 
@@ -1557,11 +1617,13 @@ async def agent_virtual_nas_files_export(
     revision: str,
     requested_revision: str | None = None,
     files: list[str] = Query(min_length=1),
+    drive_id: str | None = None,
 ):
     _require_agent(req)
     try:
+        export_kwargs = {"drive_id": drive_id} if drive_id is not None else {}
         stream = manager.virtual_nas.export_model_files(
-            model_id, revision, files, requested_revision,
+            model_id, revision, files, requested_revision, **export_kwargs,
         )
         return StreamingResponse(stream, media_type=FILE_STREAM_CONTENT_TYPE)
     except (ValueError, LookupError, RuntimeError) as exc:
@@ -1569,7 +1631,9 @@ async def agent_virtual_nas_files_export(
 
 
 @app.put("/api/agent/virtual-nas/models/{model_id:path}/files/import")
-async def agent_virtual_nas_files_import(model_id: str, req: Request):
+async def agent_virtual_nas_files_import(
+    model_id: str, req: Request, drive_id: str | None = None,
+):
     _require_agent(req)
     expected_header = req.headers.get("x-sparkdeck-expected-bytes")
     model_bytes_header = req.headers.get("x-sparkdeck-model-bytes")
@@ -1580,9 +1644,10 @@ async def agent_virtual_nas_files_import(model_id: str, req: Request):
             raise ValueError("X-SparkDeck-Expected-Bytes must not be negative")
         if model_bytes is not None and model_bytes <= 0:
             raise ValueError("X-SparkDeck-Model-Bytes must be positive")
+        import_kwargs = {"drive_id": drive_id} if drive_id is not None else {}
         result = await manager.virtual_nas.import_model_files(
             model_id, req.stream(), expected_bytes=expected_bytes,
-            required_model_bytes=model_bytes,
+            required_model_bytes=model_bytes, **import_kwargs,
         )
         return _public_storage_payload(result)
     except (TypeError, ValueError, LookupError, RuntimeError) as exc:
@@ -1590,17 +1655,25 @@ async def agent_virtual_nas_files_import(model_id: str, req: Request):
 
 
 @app.get("/api/agent/virtual-nas/models/{model_id:path}/export")
-async def agent_virtual_nas_export(model_id: str, req: Request):
+async def agent_virtual_nas_export(
+    model_id: str, req: Request, drive_id: str | None = None,
+):
     _require_agent(req)
     try:
-        stream = manager.virtual_nas.export_model(model_id)
+        stream = (
+            manager.virtual_nas.export_model(model_id, drive_id=drive_id)
+            if drive_id is not None
+            else manager.virtual_nas.export_model(model_id)
+        )
         return StreamingResponse(stream, media_type=FILE_STREAM_CONTENT_TYPE)
     except (ValueError, LookupError, RuntimeError) as exc:
         raise _storage_error(exc) from exc
 
 
 @app.put("/api/agent/virtual-nas/models/{model_id:path}/import")
-async def agent_virtual_nas_import(model_id: str, req: Request):
+async def agent_virtual_nas_import(
+    model_id: str, req: Request, drive_id: str | None = None,
+):
     _require_agent(req)
     expected_header = req.headers.get("x-sparkdeck-expected-bytes")
     model_bytes_header = req.headers.get("x-sparkdeck-model-bytes")
@@ -1611,9 +1684,14 @@ async def agent_virtual_nas_import(model_id: str, req: Request):
             raise ValueError("X-SparkDeck-Expected-Bytes must not be negative")
         if model_bytes is not None and model_bytes <= 0:
             raise ValueError("X-SparkDeck-Model-Bytes must be positive")
+        import_kwargs: dict[str, Any] = {
+            "expected_bytes": expected_bytes,
+            "required_model_bytes": model_bytes,
+        }
+        if drive_id is not None:
+            import_kwargs["drive_id"] = drive_id
         result = await manager.virtual_nas.import_model(
-            model_id, req.stream(), expected_bytes=expected_bytes,
-            required_model_bytes=model_bytes,
+            model_id, req.stream(), **import_kwargs,
         )
         return _public_storage_payload(result)
     except (TypeError, ValueError, LookupError, RuntimeError, FileExistsError) as exc:
@@ -1625,10 +1703,18 @@ async def agent_virtual_nas_export_capability(model_id: str, req: Request):
     _require_agent(req)
     try:
         body = await req.json()
-        if not isinstance(body, dict) or set(body) != {"revision"} or body["revision"] is not None and not isinstance(body["revision"], str):
+        if (
+            not isinstance(body, dict)
+            or "revision" not in body
+            or set(body) - {"revision", "drive_id"}
+            or (body["revision"] is not None and not isinstance(body["revision"], str))
+            or (body.get("drive_id") is not None and not isinstance(body.get("drive_id"), str))
+        ):
             raise ValueError("direct transfer capability request requires a revision")
+        drive_id = body.get("drive_id")
         capability = await asyncio.to_thread(
-            manager.virtual_nas.issue_direct_export_capability, model_id, body["revision"],
+            manager.virtual_nas.issue_direct_export_capability,
+            model_id, body["revision"], drive_id,
         )
         return {"capability": capability}
     except json.JSONDecodeError as exc:
@@ -1655,9 +1741,14 @@ async def agent_virtual_nas_import_from_peer(model_id: str, req: Request):
     _require_agent(req)
     try:
         body = await req.json()
-        if not isinstance(body, dict) or set(body) != {
+        required_keys = {
             "source_agent_url", "source_capability", "model_bytes", "transfer_id",
-        }:
+        }
+        if (
+            not isinstance(body, dict)
+            or not required_keys.issubset(set(body))
+            or set(body) - (required_keys | {"target_drive_id"})
+        ):
             raise ValueError("direct transfer request has invalid fields")
         source_agent_url = normalize_agent_url(body["source_agent_url"])
         if urlsplit(source_agent_url).scheme != "http":
@@ -1666,20 +1757,76 @@ async def agent_virtual_nas_import_from_peer(model_id: str, req: Request):
         source_capability = body["source_capability"]
         model_bytes = body["model_bytes"]
         transfer_id = body["transfer_id"]
+        target_drive_id = body.get("target_drive_id")
         if (
             not isinstance(source_capability, str)
             or isinstance(model_bytes, bool) or not isinstance(model_bytes, int) or model_bytes <= 0
             or not isinstance(transfer_id, str) or not transfer_id
+            or (target_drive_id is not None and not isinstance(target_drive_id, str))
         ):
             raise ValueError("direct transfer request has invalid values")
+        peer_kwargs: dict[str, Any] = {}
+        if target_drive_id is not None:
+            peer_kwargs["target_drive_id"] = target_drive_id
         result = await manager.virtual_nas.import_model_from_peer(
             model_id, source_agent_url, source_capability,
             req.headers.get(COORDINATOR_ID_HEADER, ""), model_bytes, transfer_id,
+            **peer_kwargs,
         )
         return _public_storage_payload(result)
     except json.JSONDecodeError as exc:
         raise HTTPException(400, "request body is not valid JSON") from exc
     except (TypeError, ValueError, LookupError, RuntimeError, FileExistsError) as exc:
+        raise _storage_error(exc) from exc
+
+
+@app.post("/api/agent/virtual-nas/models/{model_id:path}/local-transfer")
+async def agent_virtual_nas_local_transfer(model_id: str, req: Request):
+    _require_agent(req)
+    try:
+        body = await req.json()
+        if not isinstance(body, dict) or set(body) - {
+            "source_drive_id", "target_drive_id", "mode",
+            "revision", "requested_revision", "transfer_id",
+        }:
+            raise ValueError("local transfer request has invalid fields")
+        result = await manager.virtual_nas.copy_model_between_drives(
+            model_id,
+            body.get("source_drive_id") or "default",
+            body.get("target_drive_id") or "",
+            mode=body.get("mode") or "copy",
+            revision=body.get("revision"),
+            requested_revision=body.get("requested_revision"),
+            transfer_id=body.get("transfer_id"),
+        )
+        return _public_storage_payload(result)
+    except TransferCanceled:
+        return {"status": "canceled"}
+    except json.JSONDecodeError as exc:
+        raise HTTPException(400, "request body is not valid JSON") from exc
+    except (TypeError, ValueError, LookupError, RuntimeError, FileExistsError) as exc:
+        raise _storage_error(exc) from exc
+
+
+@app.get("/api/agent/virtual-nas/models/{model_id:path}/local-transfers/{transfer_id}")
+async def agent_virtual_nas_local_transfer_status(
+    model_id: str, transfer_id: str, req: Request,
+):
+    _require_agent(req)
+    try:
+        return manager.virtual_nas.local_transfer_status(transfer_id)
+    except LookupError as exc:
+        raise _storage_error(exc) from exc
+
+
+@app.delete("/api/agent/virtual-nas/models/{model_id:path}/local-transfers/{transfer_id}")
+async def agent_virtual_nas_cancel_local_transfer(
+    model_id: str, transfer_id: str, req: Request,
+):
+    _require_agent(req)
+    try:
+        return await manager.virtual_nas.cancel_local_transfer(transfer_id)
+    except (LookupError, RuntimeError) as exc:
         raise _storage_error(exc) from exc
 
 
@@ -1693,20 +1840,30 @@ async def agent_virtual_nas_peer_import_status(model_id: str, transfer_id: str, 
 
 
 @app.delete("/api/agent/virtual-nas/models/{model_id:path}/peer-imports/{transfer_id}")
-async def agent_virtual_nas_cancel_peer_import(model_id: str, transfer_id: str, req: Request):
+async def agent_virtual_nas_cancel_peer_import(
+    model_id: str, transfer_id: str, req: Request, drive_id: str | None = None,
+):
     _require_agent(req)
     try:
-        return await manager.virtual_nas.cancel_peer_import(model_id, transfer_id)
-    except LookupError as exc:
+        cancel_kwargs = {"drive_id": drive_id} if drive_id is not None else {}
+        return await manager.virtual_nas.cancel_peer_import(
+            model_id, transfer_id, **cancel_kwargs,
+        )
+    except (LookupError, RuntimeError) as exc:
         raise _storage_error(exc) from exc
 
 
 @app.delete("/api/agent/virtual-nas/models/{model_id:path}")
-async def agent_virtual_nas_delete(model_id: str, req: Request):
+async def agent_virtual_nas_delete(
+    model_id: str, req: Request, drive_id: str | None = None,
+):
     _require_agent(req)
     try:
+        delete_kwargs = {"drive_id": drive_id} if drive_id is not None else {}
         return _public_storage_payload(
-            await manager.delete_virtual_nas_model(LOCAL_NODE_ID, model_id)
+            await manager.delete_virtual_nas_model(
+                LOCAL_NODE_ID, model_id, **delete_kwargs,
+            )
         )
     except (ValueError, LookupError, RuntimeError) as exc:
         raise _storage_error(exc) from exc
@@ -3773,14 +3930,81 @@ async def v1_storage_settings(req: Request):
     return await v1_storage()
 
 
+def _parse_target_drive_ids(raw: Any) -> dict[str, str] | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("target_drive_ids must be an object mapping node_id to drive_id")
+    parsed: dict[str, str] = {}
+    for key, value in raw.items():
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError("target_drive_ids keys must be non-empty node IDs")
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("target_drive_ids values must be non-empty drive IDs")
+        parsed[key.strip()] = value.strip()
+    return parsed
+
+
+@app.get("/api/v1/storage/nodes/{node_id}/disks")
+async def v1_storage_node_disks(node_id: str):
+    if not node_id.strip():
+        raise HTTPException(400, "node_id must not be empty")
+    try:
+        return await manager.node_storage_disks(node_id.strip())
+    except (ValueError, LookupError, RuntimeError) as exc:
+        raise _storage_error(exc) from exc
+
+
+@app.get("/api/v1/storage/nodes/{node_id}/drives")
+async def v1_storage_node_drives(node_id: str):
+    if not node_id.strip():
+        raise HTTPException(400, "node_id must not be empty")
+    try:
+        return await manager.node_storage_drives(node_id.strip())
+    except (ValueError, LookupError, RuntimeError) as exc:
+        raise _storage_error(exc) from exc
+
+
+@app.post("/api/v1/storage/nodes/{node_id}/drives", status_code=201)
+async def v1_storage_add_node_drive(node_id: str, req: Request):
+    _require_same_origin_or_forwarded(req)
+    if not node_id.strip():
+        raise HTTPException(400, "node_id must not be empty")
+    try:
+        body = await req.json()
+        if not isinstance(body, dict) or set(body) - {"label", "path", "id"}:
+            raise ValueError("request may contain only label, path, and optional id")
+        return await manager.add_node_storage_drive(
+            node_id.strip(),
+            label=body.get("label"),
+            path=body.get("path"),
+            drive_id=body.get("id"),
+        )
+    except json.JSONDecodeError as exc:
+        raise HTTPException(400, "request body is not valid JSON") from exc
+    except (ValueError, LookupError, RuntimeError, FileExistsError) as exc:
+        raise _storage_error(exc) from exc
+
+
+@app.delete("/api/v1/storage/nodes/{node_id}/drives/{drive_id}")
+async def v1_storage_remove_node_drive(node_id: str, drive_id: str, req: Request):
+    _require_same_origin_or_forwarded(req)
+    if not node_id.strip() or not drive_id.strip():
+        raise HTTPException(400, "node_id and drive_id must not be empty")
+    try:
+        return await manager.remove_node_storage_drive(node_id.strip(), drive_id.strip())
+    except (ValueError, LookupError, RuntimeError) as exc:
+        raise _storage_error(exc) from exc
+
+
 @app.post("/api/v1/storage/transfers/preflight")
 async def v1_storage_transfer_preflight(req: Request):
     try:
         body = await req.json()
         if not isinstance(body, dict):
             raise ValueError("request body must be an object")
-        if set(body) - {"model_id", "revision", "artifact"}:
-            raise ValueError("request may contain only model_id, revision, and artifact")
+        if set(body) - {"model_id", "revision", "artifact", "target_drive_ids"}:
+            raise ValueError("request may contain only model_id, revision, artifact, and target_drive_ids")
         model_id = body.get("model_id")
         revision = body.get("revision")
         if not isinstance(model_id, str) or not model_id.strip():
@@ -3792,13 +4016,17 @@ async def v1_storage_transfer_preflight(req: Request):
             not isinstance(artifact, str) or not artifact.strip()
         ):
             raise ValueError("artifact must be a non-empty repo-relative filename")
+        target_drive_ids = _parse_target_drive_ids(body.get("target_drive_ids"))
         files = (
             sparkdeck.public_gguf_pull_files(model_id.strip(), artifact.strip())
             if isinstance(artifact, str) else None
         )
+        preflight_kwargs: dict[str, Any] = {"files": files}
+        if target_drive_ids is not None:
+            preflight_kwargs["target_drive_ids"] = target_drive_ids
         return _public_storage_payload(
             await manager.virtual_nas_transfer_preflight(
-                model_id.strip(), revision, files=files,
+                model_id.strip(), revision, **preflight_kwargs,
             )
         )
     except json.JSONDecodeError as exc:
@@ -3815,30 +4043,83 @@ async def v1_storage_transfer(req: Request):
         body = await req.json()
         if not isinstance(body, dict):
             raise ValueError("request body must be an object")
-        if set(body) - {"model_id", "source_node_id", "target_node_ids", "revision"}:
+        if set(body) - {
+            "model_id", "source_node_id", "source_drive_id",
+            "target_node_ids", "target_drive_id", "target_drive_ids",
+            "targets", "mode", "revision",
+        }:
             raise ValueError("request contains unsupported fields")
         model_id = body.get("model_id")
         source_node_id = body.get("source_node_id")
+        source_drive_id = body.get("source_drive_id")
         target_node_ids = body.get("target_node_ids")
+        target_drive_id = body.get("target_drive_id")
+        target_drive_ids = _parse_target_drive_ids(body.get("target_drive_ids"))
+        raw_targets = body.get("targets")
+        mode = body.get("mode") or "copy"
         revision = body.get("revision")
         if not isinstance(model_id, str) or not model_id.strip():
             raise ValueError("model_id must be a non-empty model ID")
         if not isinstance(source_node_id, str) or not source_node_id.strip():
             raise ValueError("source_node_id must be a non-empty node ID")
+        if source_drive_id is not None and (
+            not isinstance(source_drive_id, str) or not source_drive_id.strip()
+        ):
+            raise ValueError("source_drive_id must be a non-empty drive ID")
+        if target_drive_id is not None and (
+            not isinstance(target_drive_id, str) or not target_drive_id.strip()
+        ):
+            raise ValueError("target_drive_id must be a non-empty drive ID")
+        if not isinstance(mode, str) or mode.strip().lower() not in {"copy", "move"}:
+            raise ValueError("mode must be 'copy' or 'move'")
         if revision is not None and not isinstance(revision, str):
             raise ValueError("revision must be a string")
-        if (
-            not isinstance(target_node_ids, list)
-            or not target_node_ids
-            or any(not isinstance(item, str) or not item.strip() for item in target_node_ids)
-        ):
-            raise ValueError("target_node_ids must contain at least one node ID")
-        targets = [item.strip() for item in target_node_ids]
-        if len(set(targets)) != len(targets):
-            raise ValueError("target_node_ids must not contain duplicates")
+        transfer_targets: list[dict[str, str]] | None = None
+        targets: list[str] = []
+        if raw_targets is not None:
+            if not isinstance(raw_targets, list) or not raw_targets:
+                raise ValueError("targets must contain at least one target")
+            transfer_targets = []
+            seen_pairs: set[tuple[str, str]] = set()
+            for item in raw_targets:
+                if not isinstance(item, dict) or set(item) - {"node_id", "drive_id"}:
+                    raise ValueError("each target must contain node_id and optional drive_id")
+                t_node = item.get("node_id")
+                t_drive = item.get("drive_id")
+                if not isinstance(t_node, str) or not t_node.strip():
+                    raise ValueError("target node_id must be a non-empty string")
+                if t_drive is not None and (not isinstance(t_drive, str) or not t_drive.strip()):
+                    raise ValueError("target drive_id must be a non-empty string")
+                pair = (t_node.strip(), (t_drive.strip() if isinstance(t_drive, str) else "default"))
+                if pair in seen_pairs:
+                    raise ValueError("targets must not contain duplicates")
+                seen_pairs.add(pair)
+                transfer_targets.append({"node_id": pair[0], "drive_id": pair[1]})
+        else:
+            if (
+                not isinstance(target_node_ids, list)
+                or not target_node_ids
+                or any(not isinstance(item, str) or not item.strip() for item in target_node_ids)
+            ):
+                raise ValueError("target_node_ids must contain at least one node ID")
+            targets = [item.strip() for item in target_node_ids]
+            if len(set(targets)) != len(targets):
+                raise ValueError("target_node_ids must not contain duplicates")
+        transfer_kwargs: dict[str, Any] = {}
+        if isinstance(source_drive_id, str):
+            transfer_kwargs["source_drive_id"] = source_drive_id.strip()
+        if isinstance(target_drive_id, str):
+            transfer_kwargs["target_drive_id"] = target_drive_id.strip()
+        if target_drive_ids is not None:
+            transfer_kwargs["target_drive_ids"] = target_drive_ids
+        if transfer_targets is not None:
+            transfer_kwargs["transfer_targets"] = transfer_targets
+        normalized_mode = mode.strip().lower()
+        if normalized_mode != "copy":
+            transfer_kwargs["mode"] = normalized_mode
         result = await manager.queue_virtual_nas_transfer(
             model_id.strip(), source_node_id.strip(),
-            targets, revision,
+            targets, revision, **transfer_kwargs,
         )
         return _public_storage_payload(result)
     except json.JSONDecodeError as exc:
@@ -3847,7 +4128,9 @@ async def v1_storage_transfer(req: Request):
         raise _storage_error(exc) from exc
 
 
-async def _recipe_preparation_request(recipe_id: str, req: Request) -> tuple[dict, dict, list[str]]:
+async def _recipe_preparation_request(
+    recipe_id: str, req: Request,
+) -> tuple[dict, dict, list[str], str | None, dict[str, str] | None]:
     recipe = await manager.get_recipe(recipe_id)
     if not recipe:
         raise LookupError("saved configuration not found")
@@ -3857,8 +4140,10 @@ async def _recipe_preparation_request(recipe_id: str, req: Request) -> tuple[dic
     if manager._resolve_local_path(str(recipe.get("model") or "")):
         raise ValueError("local-path recipes do not use model preparation")
     body = await req.json()
-    if not isinstance(body, dict) or set(body) - {"node_ids", "download_node_id"}:
-        raise ValueError("request may contain only node_ids and download_node_id")
+    if not isinstance(body, dict) or set(body) - {
+        "node_ids", "download_node_id", "target_drive_ids",
+    }:
+        raise ValueError("request may contain only node_ids, download_node_id, and target_drive_ids")
     node_ids = body.get("node_ids")
     if not isinstance(node_ids, list) or not node_ids or any(
         not isinstance(item, str) or not item.strip() for item in node_ids
@@ -3873,17 +4158,18 @@ async def _recipe_preparation_request(recipe_id: str, req: Request) -> tuple[dic
     download_node_id = raw_seed.strip() if isinstance(raw_seed, str) else None
     if download_node_id and download_node_id not in selected:
         raise ValueError("download_node_id must be one of the selected nodes")
+    target_drive_ids = _parse_target_drive_ids(body.get("target_drive_ids"))
     if len(selected) != contract["required_node_count"]:
         raise ValueError(
             f"this saved configuration requires exactly {contract['required_node_count']} node(s)"
         )
     await manager.selected_cluster_nodes(selected)
-    return recipe, contract, selected, download_node_id
+    return recipe, contract, selected, download_node_id, target_drive_ids
 
 
 async def _async_model_preparation_request(
     req: Request,
-) -> tuple[str, str | None, list[str], str | None, str | None]:
+) -> tuple[str, str | None, list[str], str | None, str | None, dict[str, str] | None]:
     """Parse a generic model preparation request body.
 
     ``artifact`` selects one repo-relative GGUF quantization: the pull then
@@ -3893,10 +4179,11 @@ async def _async_model_preparation_request(
     body = await req.json()
     if not isinstance(body, dict) or set(body) - {
         "model_id", "revision", "node_ids", "download_node_id", "artifact",
+        "target_drive_ids",
     }:
         raise ValueError(
             "request may contain only model_id, revision, node_ids, "
-            "download_node_id, and artifact"
+            "download_node_id, artifact, and target_drive_ids"
         )
     model_id = body.get("model_id")
     if not isinstance(model_id, str) or not model_id.strip():
@@ -3923,10 +4210,12 @@ async def _async_model_preparation_request(
         not isinstance(artifact, str) or not artifact.strip()
     ):
         raise ValueError("artifact must be a non-empty repo-relative filename")
+    target_drive_ids = _parse_target_drive_ids(body.get("target_drive_ids"))
     await manager.selected_cluster_nodes(selected)
     return (
         model_id.strip(), revision, selected, download_node_id,
         artifact.strip() if isinstance(artifact, str) else None,
+        target_drive_ids,
     )
 
 
@@ -3947,17 +4236,22 @@ def _spawn_artifact_pull(coro) -> None:
 @app.post("/api/v1/storage/preparations/preflight")
 async def v1_model_preparation_preflight(req: Request):
     try:
-        model_id, revision, node_ids, download_node_id, artifact = (
+        model_id, revision, node_ids, download_node_id, artifact, target_drive_ids = (
             await _async_model_preparation_request(req)
         )
         files = (
             sparkdeck.public_gguf_pull_files(model_id, artifact)
             if artifact else None
         )
+        preflight_kwargs: dict[str, Any] = {
+            "download_node_id": download_node_id,
+            "files": files,
+        }
+        if target_drive_ids is not None:
+            preflight_kwargs["target_drive_ids"] = target_drive_ids
         return _public_storage_payload(
             await manager.recipe_model_preparation_preflight(
-                model_id, revision, node_ids, download_node_id=download_node_id,
-                files=files,
+                model_id, revision, node_ids, **preflight_kwargs,
             )
         )
     except json.JSONDecodeError as exc:
@@ -3971,7 +4265,7 @@ async def v1_model_preparation(req: Request):
     _require_virtual_nas_enabled()
     _require_same_origin_or_forwarded(req)
     try:
-        model_id, revision, node_ids, download_node_id, artifact = (
+        model_id, revision, node_ids, download_node_id, artifact, target_drive_ids = (
             await _async_model_preparation_request(req)
         )
         if artifact:
@@ -3979,21 +4273,39 @@ async def v1_model_preparation(req: Request):
             # artifact's own size, then seed and fan out without queuing
             # whole-repository transfer jobs.
             files = sparkdeck.public_gguf_pull_files(model_id, artifact)
+            plan_kwargs: dict[str, Any] = {
+                "download_node_id": download_node_id,
+                "files": files,
+            }
+            if target_drive_ids is not None:
+                plan_kwargs["target_drive_ids"] = target_drive_ids
             plan = await manager.recipe_model_preparation_preflight(
-                model_id, revision, node_ids, download_node_id=download_node_id,
-                files=files,
+                model_id, revision, node_ids, **plan_kwargs,
             )
             if not plan.get("eligible"):
                 raise RuntimeError(
                     str(plan.get("reason") or "model preparation is not eligible")
                 )
             seed = download_node_id or node_ids[0]
+            resolved_drive_map: dict[str, str] = {}
+            for item in plan.get("targets") or []:
+                nid = item.get("node_id")
+                did = item.get("drive_id")
+                if nid in node_ids and did:
+                    resolved_drive_map[str(nid)] = str(did)
+            if target_drive_ids:
+                for nid, did in target_drive_ids.items():
+                    if nid in node_ids and did:
+                        resolved_drive_map[str(nid)] = str(did)
             if len(set(node_ids)) == 1:
-                # A single destination needs no fan-out, so the selective
-                # download rides the durable transfer queue: a pending entry
-                # with a live progress bar that survives controller restarts.
+                seed_drive = resolved_drive_map.get(seed)
+                sel_kwargs = (
+                    {"drive_id": seed_drive}
+                    if seed_drive and seed_drive != "default"
+                    else {}
+                )
                 result = await manager.queue_selected_model_files(
-                    plan, seed, files,
+                    plan, seed, files, **sel_kwargs,
                 )
                 return _public_storage_payload({
                     **result,
@@ -4005,8 +4317,14 @@ async def v1_model_preparation(req: Request):
                 })
             # Multiple destinations seed once from the Hub, then fan out
             # file-scoped Virtual NAS streams between nodes.
+            dist_kwargs = (
+                {"target_drive_ids": resolved_drive_map}
+                if any(v != "default" for v in resolved_drive_map.values())
+                else {}
+            )
             _spawn_artifact_pull(sparkdeck.distribute_gguf_pull(
                 model_id, artifact, revision or "main", node_ids, seed,
+                **dist_kwargs,
             ))
             return _public_storage_payload({
                 "job_ids": [], "jobs": [],
@@ -4016,9 +4334,13 @@ async def v1_model_preparation(req: Request):
                     "download_node_id": seed, "status": "queued",
                 },
             })
+        prep_kwargs = (
+            {"target_drive_ids": target_drive_ids}
+            if target_drive_ids is not None else {}
+        )
         return _public_storage_payload(
             await manager.queue_recipe_model_preparation(
-                model_id, revision, node_ids, download_node_id,
+                model_id, revision, node_ids, download_node_id, **prep_kwargs,
             )
         )
     except json.JSONDecodeError as exc:
@@ -4030,13 +4352,16 @@ async def v1_model_preparation(req: Request):
 @app.post("/api/v1/recipes/{recipe_id}/prepare/preflight")
 async def v1_recipe_preparation_preflight(recipe_id: str, req: Request):
     try:
-        recipe, contract, node_ids, download_node_id = (
+        recipe, contract, node_ids, download_node_id, target_drive_ids = (
             await _recipe_preparation_request(recipe_id, req)
         )
+        preflight_kwargs: dict[str, Any] = {"download_node_id": download_node_id}
+        if target_drive_ids is not None:
+            preflight_kwargs["target_drive_ids"] = target_drive_ids
         return _public_storage_payload(
             await manager.recipe_model_preparation_preflight(
                 str(recipe.get("model") or ""), contract.get("model_revision"), node_ids,
-                download_node_id=download_node_id,
+                **preflight_kwargs,
             )
         )
     except json.JSONDecodeError as exc:
@@ -4050,13 +4375,17 @@ async def v1_recipe_preparation(recipe_id: str, req: Request):
     _require_virtual_nas_enabled()
     _require_same_origin_or_forwarded(req)
     try:
-        recipe, contract, node_ids, download_node_id = (
+        recipe, contract, node_ids, download_node_id, target_drive_ids = (
             await _recipe_preparation_request(recipe_id, req)
+        )
+        prep_kwargs = (
+            {"target_drive_ids": target_drive_ids}
+            if target_drive_ids is not None else {}
         )
         return _public_storage_payload(
             await manager.queue_recipe_model_preparation(
                 str(recipe.get("model") or ""), contract.get("model_revision"),
-                node_ids, download_node_id,
+                node_ids, download_node_id, **prep_kwargs,
             )
         )
     except json.JSONDecodeError as exc:
@@ -4079,13 +4408,18 @@ async def v1_storage_cancel(job_id: str):
 
 
 @app.delete("/api/v1/storage/nodes/{node_id}/models/{model_id:path}")
-async def v1_storage_delete_model(node_id: str, model_id: str):
+async def v1_storage_delete_model(
+    node_id: str, model_id: str, drive_id: str | None = None,
+):
     _require_virtual_nas_enabled()
     if not node_id.strip() or not model_id.strip():
         raise HTTPException(400, "node_id and model_id must not be empty")
     try:
+        delete_kwargs = {"drive_id": drive_id} if drive_id is not None else {}
         return _public_storage_payload(
-            await manager.delete_virtual_nas_model(node_id.strip(), model_id)
+            await manager.delete_virtual_nas_model(
+                node_id.strip(), model_id, **delete_kwargs,
+            )
         )
     except (ValueError, LookupError, RuntimeError) as exc:
         raise _storage_error(exc) from exc
@@ -4100,14 +4434,23 @@ async def v1_storage_finish_model_download(node_id: str, model_id: str, req: Req
     _require_same_origin_or_forwarded(req)
     try:
         body = await req.json()
-        if not isinstance(body, dict) or set(body) - {"revision"}:
-            raise ValueError("request may contain only revision")
+        if not isinstance(body, dict) or set(body) - {"revision", "drive_id", "allow_fresh"}:
+            raise ValueError("request may contain only revision, drive_id, and allow_fresh")
         revision = body.get("revision")
         if revision is not None and not isinstance(revision, str):
             raise ValueError("revision must be a string")
+        drive_id = body.get("drive_id")
+        if drive_id is not None and (not isinstance(drive_id, str) or not drive_id.strip()):
+            raise ValueError("drive_id must be a non-empty string")
+        allow_fresh = bool(body.get("allow_fresh", False))
+        dl_kwargs: dict[str, Any] = {}
+        if isinstance(drive_id, str):
+            dl_kwargs["drive_id"] = drive_id.strip()
+        if allow_fresh:
+            dl_kwargs["allow_fresh"] = True
         return _public_storage_payload(
             await manager.queue_virtual_nas_download(
-                model_id.strip(), node_id.strip(), revision,
+                model_id.strip(), node_id.strip(), revision, **dl_kwargs,
             )
         )
     except json.JSONDecodeError as exc:
@@ -4144,8 +4487,14 @@ async def v1_deployment_prepare_preflight(deployment_id: str, req: Request):
     ):
         raise HTTPException(400, "node_ids must contain non-empty node IDs")
     try:
+        target_drive_ids = _parse_target_drive_ids(body.get("target_drive_ids"))
+        preflight_kwargs = (
+            {"target_drive_ids": target_drive_ids}
+            if target_drive_ids is not None else {}
+        )
         return await sparkdeck.deployment_preparation_preflight(
             deployment_id, [item.strip() for item in node_ids],
+            **preflight_kwargs,
         )
     except LookupError as e:
         raise HTTPException(404, str(e))
@@ -4178,11 +4527,17 @@ async def v1_deployment_prepare(deployment_id: str, req: Request):
     ):
         raise HTTPException(400, "download_node_id must be a non-empty node ID")
     try:
-        return await sparkdeck.deployment_prepare(
-            deployment_id, [item.strip() for item in node_ids],
-            download_node_id=(
+        target_drive_ids = _parse_target_drive_ids(body.get("target_drive_ids"))
+        prep_kwargs: dict[str, Any] = {
+            "download_node_id": (
                 download_node_id.strip() if download_node_id else None
             ),
+        }
+        if target_drive_ids is not None:
+            prep_kwargs["target_drive_ids"] = target_drive_ids
+        return await sparkdeck.deployment_prepare(
+            deployment_id, [item.strip() for item in node_ids],
+            **prep_kwargs,
         )
     except LookupError as e:
         raise HTTPException(404, str(e))

@@ -44,6 +44,16 @@ from .download_throttle import (
     parse_bandwidth_mbps,
 )
 from .embeddings import CachedEmbedding, embedding_descriptor
+from .storage_drives import (
+    DEFAULT_DRIVE_ID,
+    DEFAULT_DRIVE_LABEL,
+    StorageDriveConfig,
+    drive_fs_group_map,
+    drive_usage,
+    find_drive,
+    is_drive_available,
+    validate_drive_id,
+)
 
 
 LOCAL_NODE_ID = "local"
@@ -60,6 +70,8 @@ VIRTUAL_NAS_FILES_DOWNLOAD_CAPABILITY = "virtual-nas-files-download-v1"
 # only send the field when the probed agent health advertises this capability.
 VIRTUAL_NAS_DOWNLOAD_BANDWIDTH_CAPABILITY = "virtual-nas-download-bandwidth-v1"
 VIRTUAL_NAS_DIRECT_TRANSFER_CAPABILITY = "virtual-nas-direct-file-transfer-v2"
+VIRTUAL_NAS_MULTI_DRIVE_CAPABILITY = "virtual-nas-multi-drive-v1"
+_VALID_TRANSFER_MODES = frozenset({"copy", "move"})
 FILE_STREAM_CHUNK_BYTES = 4 * 1024 * 1024
 FILE_STREAM_CONTENT_TYPE = "application/vnd.sparkdeck.file-stream"
 _FILE_STREAM_MAGIC = b"SPARKDECK-FILE-STREAM/1\n"
@@ -558,8 +570,9 @@ def _validate_file_stream_link(path: PurePosixPath, target: Any, root_name: str)
 
 def _create_file_stream_link(destination: Path, target: str, stage: Path) -> None:
     """Create a safe relative link, falling back to a zero-copy hardlink."""
+    link_target = os.path.normpath(target) if os.name == "nt" else target
     try:
-        os.symlink(target, destination)
+        os.symlink(link_target, destination)
         return
     except (NotImplementedError, PermissionError, OSError) as exc:
         # Windows service accounts commonly lack symlink privileges. Hugging
@@ -727,9 +740,13 @@ class VirtualNAS:
         download_bandwidth_provider: Callable[[], Any] | None = None,
         internet_transfer_lock: asyncio.Lock | None = None,
         dispatched_download_lock: asyncio.Lock | None = None,
+        drives_provider: Callable[[], list[StorageDriveConfig]] | None = None,
+        model_in_use_checker: Callable[[str, str], Awaitable[bool]] | None = None,
     ):
         self.data_dir = Path(data_dir)
         self._hub_path_provider = hub_path_provider
+        self._drives_provider = drives_provider
+        self._model_in_use_checker = model_in_use_checker
         self.node_registry = node_registry
         self._enabled_provider = enabled_provider
         self._token_provider = token_provider or (lambda: "")
@@ -762,8 +779,10 @@ class VirtualNAS:
         self._dispatcher: asyncio.Task | None = None
         self._active: dict[str, asyncio.Task] = {}
         self._active_endpoints: dict[str, frozenset[str]] = {}
+        self._node_drive_fs_groups: dict[str, dict[str, str]] = {}
         self._direct_export_capabilities: dict[str, dict[str, Any]] = {}
         self._peer_imports: dict[str, dict[str, Any]] = {}
+        self._local_transfers: dict[str, dict[str, Any]] = {}
         self._cancel_events: dict[str, asyncio.Event] = {}
         self._last_progress_save: dict[str, float] = {}
         self._streaming_models: dict[str, int] = {}
@@ -800,8 +819,32 @@ class VirtualNAS:
     def enabled(self) -> bool:
         return bool(self._enabled_provider())
 
-    def _hub(self) -> Path:
-        return Path(self._hub_path_provider()).expanduser().resolve()
+    def configured_drives(self) -> list[StorageDriveConfig]:
+        if self._drives_provider is not None:
+            drives = list(self._drives_provider() or [])
+            if drives:
+                return drives
+        hub = Path(self._hub_path_provider()).expanduser().resolve()
+        cache_root = hub.parent if hub.name == "hub" else hub
+        return [
+            StorageDriveConfig(
+                id=DEFAULT_DRIVE_ID,
+                label=DEFAULT_DRIVE_LABEL,
+                path=cache_root,
+                is_primary=True,
+            )
+        ]
+
+    def _hub(self, drive_id: str | None = None) -> Path:
+        target = validate_drive_id(drive_id)
+        if target == DEFAULT_DRIVE_ID:
+            return Path(self._hub_path_provider()).expanduser().resolve()
+        drive = find_drive(self.configured_drives(), target)
+        if not is_drive_available(drive):
+            raise RuntimeError(
+                f"storage drive '{drive.label}' ({drive.id}) is unavailable or unmounted"
+            )
+        return drive.hub_path.expanduser().resolve()
 
     async def _await_uncancelable(self, operation: Awaitable[Any]) -> Any:
         """Finish work that cannot be safely stopped after it has begun."""
@@ -830,8 +873,8 @@ class VirtualNAS:
                 else:
                     self._transfer_tasks.pop(task, None)
 
-    def _model_path(self, model_id: str) -> Path:
-        hub = self._hub()
+    def _model_path(self, model_id: str, drive_id: str | None = None) -> Path:
+        hub = self._hub(drive_id)
         candidate = hub / _cache_name(model_id)
         if candidate.parent.resolve() != hub:
             raise ValueError("model cache path escapes the Hugging Face hub")
@@ -857,12 +900,13 @@ class VirtualNAS:
 
     def _write_revision_ref(
         self, model_id: str, requested_revision: str, resolved_revision: str,
+        drive_id: str | None = None,
     ) -> None:
         requested_revision = validate_revision(requested_revision)
         resolved_revision = validate_revision(resolved_revision)
         if requested_revision == resolved_revision:
             return
-        repository = self._model_path(model_id)
+        repository = self._model_path(model_id, drive_id=drive_id)
         snapshot = repository / "snapshots" / resolved_revision
         if not snapshot.is_dir() or snapshot.is_symlink():
             raise RuntimeError("download finished without the resolved snapshot")
@@ -956,12 +1000,24 @@ class VirtualNAS:
                 recovered = True
             if status not in _ACTIVE_TRANSFER_STATES | _FINAL_TRANSFER_STATES:
                 status = "failed"
+            try:
+                source_drive_id = validate_drive_id(raw.get("source_drive_id"))
+                target_drive_id = validate_drive_id(raw.get("target_drive_id"))
+            except ValueError:
+                source_drive_id = DEFAULT_DRIVE_ID
+                target_drive_id = DEFAULT_DRIVE_ID
+            transfer_mode = (
+                "move" if raw.get("transfer_mode") == "move" else "copy"
+            )
             jobs.append({
                 "id": str(raw.get("id") or uuid.uuid4()),
                 "kind": "download" if raw.get("kind") == "download" else "transfer",
                 "model_id": raw["model_id"],
                 "source_node_id": str(raw.get("source_node_id") or LOCAL_NODE_ID),
+                "source_drive_id": source_drive_id,
                 "target_node_id": str(raw.get("target_node_id") or ""),
+                "target_drive_id": target_drive_id,
+                "transfer_mode": transfer_mode,
                 "revision": revision,
                 "requested_revision": requested_revision,
                 "depends_on_job_id": raw.get("depends_on_job_id"),
@@ -1349,14 +1405,16 @@ class VirtualNAS:
         bandwidth_mbps: float | None = None,
         cluster_bandwidth_mbps: float | None = None,
         *, operation_id: str | None = None,
+        drive_id: str | None = None,
     ) -> dict[str, Any]:
-        """Agent-side capacity gate using only this cache filesystem."""
+        """Agent-side capacity gate using only the target drive's cache filesystem."""
         model_id = validate_model_id(model_id)
         revision = validate_revision(revision)
+        target_drive = validate_drive_id(drive_id)
         if not _is_commit_sha(revision):
             raise ValueError("download revision must be an immutable Hugging Face commit SHA")
         requested_revision = validate_revision(requested_revision or revision)
-        inventory = await asyncio.to_thread(self.inventory)
+        inventory = await asyncio.to_thread(self.inventory, target_drive)
         cached_model = next((
             item for item in inventory if item.get("model_id") == model_id
         ), None)
@@ -1369,7 +1427,7 @@ class VirtualNAS:
             expected_bytes = await self.estimate_download_size(
                 model_id, revision, explicit_token, force_refresh=True,
             )
-            free_bytes = await asyncio.to_thread(self.free_bytes)
+            free_bytes = await asyncio.to_thread(self.free_bytes, target_drive)
             required = download_required_free_bytes(
                 expected_bytes,
                 cached_download_bytes(
@@ -1388,6 +1446,7 @@ class VirtualNAS:
             bandwidth_mbps=bandwidth_mbps,
             cluster_bandwidth_mbps=cluster_bandwidth_mbps,
             operation_id=operation_id,
+            drive_id=target_drive,
         )
 
     async def cancel_download_operation(self, operation_id: str) -> dict[str, Any]:
@@ -1428,6 +1487,7 @@ class VirtualNAS:
         self, model_id: str, revision: str, files: list[str], token: str,
         bytes_per_second: float = 0.0,
         cluster_bandwidth_mbps: float | None = None,
+        drive_id: str | None = None,
     ) -> None:
         """Fetch one capped file subset through the supervised download worker.
 
@@ -1455,7 +1515,7 @@ class VirtualNAS:
         )
         payload_fields = {
             "model_id": model_id, "revision": revision,
-            "parent_pid": os.getpid(), "cache_dir": str(self._hub()),
+            "parent_pid": os.getpid(), "cache_dir": str(self._hub(drive_id)),
             "files": files, "bytes_per_second": bytes_per_second,
             "token": token,
         }
@@ -1486,9 +1546,12 @@ class VirtualNAS:
         stall_timeout_seconds: float | None = None,
         stall_poll_seconds: float | None = None,
         stall_retries: int | None = None,
+        drive_id: str | None = None,
     ) -> dict[str, Any]:
         model_id = validate_model_id(model_id)
-        lock = self._process_download_locks.setdefault(model_id, asyncio.Lock())
+        target_drive = validate_drive_id(drive_id)
+        lock_key = f"{target_drive}::{model_id}" if target_drive != DEFAULT_DRIVE_ID else model_id
+        lock = self._process_download_locks.setdefault(lock_key, asyncio.Lock())
         # Retain this per-repository reservation through process teardown,
         # including failed stop attempts; another writer must never overlap.
         async with lock:
@@ -1503,6 +1566,7 @@ class VirtualNAS:
                     stall_timeout_seconds=stall_timeout_seconds,
                     stall_poll_seconds=stall_poll_seconds,
                     stall_retries=stall_retries,
+                    drive_id=target_drive,
                 )
 
     def _worker_io_counter(self, pid: int) -> int | None:
@@ -1528,7 +1592,8 @@ class VirtualNAS:
         return totals.get("rchar", 0) + totals.get("wchar", 0)
 
     def _download_cache_progress(self, model_id: str,
-                                 shared: bool) -> tuple[int, int, int]:
+                                 shared: bool,
+                                 drive_id: str | None = None) -> tuple[int, int, int]:
         """(total bytes, newest write time, file count) for this download.
 
         The whole repository is walked, not just blobs/: in no-symlink cache
@@ -1542,9 +1607,9 @@ class VirtualNAS:
         value while interior ranges are still landing, so logical size alone
         would read as frozen on a healthy pull.
         """
-        roots = [self._model_path(model_id)]
+        roots = [self._model_path(model_id, drive_id=drive_id)]
         if shared:
-            hub = self._hub()
+            hub = self._hub(drive_id)
             roots.extend([hub / "blobs", hub / "xet"])
         total = 0
         newest_ns = 0
@@ -1565,6 +1630,7 @@ class VirtualNAS:
         self, model_id: str, pid: int, stall_event: asyncio.Event, *,
         timeout_seconds: float, poll_seconds: float,
         rate_file: Path | None = None, initial_bps: float = 0.0,
+        drive_id: str | None = None,
     ) -> None:
         last_progress: tuple[int, int, int] | None = None
         last_io: int | None = None
@@ -1587,7 +1653,7 @@ class VirtualNAS:
                 io_counter = self._worker_io_counter(pid)
                 progress = await asyncio.to_thread(
                     self._download_cache_progress, model_id,
-                    io_counter is None)
+                    io_counter is None, drive_id)
             except OSError:
                 continue
             # The worker's own rate-file poller keeps rchar creeping even on
@@ -1618,6 +1684,7 @@ class VirtualNAS:
         stall_timeout_seconds: float | None = None,
         stall_poll_seconds: float | None = None,
         stall_retries: int | None = None,
+        drive_id: str | None = None,
     ) -> dict[str, Any]:
         """Run Hub's writer in an owned process; never cancel a writer thread.
 
@@ -1672,6 +1739,7 @@ class VirtualNAS:
                         model_id, revision, explicit_token, requested_revision,
                         state, worker_bps=worker_bps, rate_file=rate_file,
                         stall_timeout_seconds=timeout, stall_poll_seconds=poll,
+                        drive_id=drive_id,
                     )
                 except DownloadStalled:
                     if state["cancel"].is_set():
@@ -1700,14 +1768,18 @@ class VirtualNAS:
         requested_revision: str, state: dict[str, Any], *,
         worker_bps: float, rate_file: Path | None,
         stall_timeout_seconds: float, stall_poll_seconds: float,
+        drive_id: str | None = None,
     ) -> dict[str, Any]:
+        target_drive = validate_drive_id(drive_id)
         process = None
         completion = None
         watch_tasks: list[asyncio.Task] = []
         try:
             if state["cancel"].is_set():
                 raise TransferCanceled()
-            await asyncio.to_thread(self._reclaim_if_foreign, self._model_path(model_id))
+            await asyncio.to_thread(
+                self._reclaim_if_foreign, self._model_path(model_id, drive_id=target_drive),
+            )
             if state["cancel"].is_set():
                 raise TransferCanceled()
             launch_options = ({"creationflags": subprocess.CREATE_NO_WINDOW}
@@ -1727,10 +1799,12 @@ class VirtualNAS:
                 process = await self._await_uncancelable(launch)
                 state["cancel"].set()
                 raise
+            target_hub = self._hub(target_drive)
+            target_hub.mkdir(parents=True, exist_ok=True)
             payload_fields = {
                 "model_id": model_id, "revision": revision,
                 "parent_pid": os.getpid(),
-                "cache_dir": str(self._hub()),
+                "cache_dir": str(target_hub),
                 "bytes_per_second": worker_bps,
                 "token": (explicit_token if explicit_token is not None
                           else self._token_provider() or ""),
@@ -1748,6 +1822,7 @@ class VirtualNAS:
                     timeout_seconds=stall_timeout_seconds,
                     poll_seconds=stall_poll_seconds,
                     rate_file=rate_file, initial_bps=worker_bps,
+                    drive_id=target_drive,
                 )),
             ]
             await asyncio.wait({completion, *watch_tasks},
@@ -1763,14 +1838,15 @@ class VirtualNAS:
                 await completion
                 if process.returncode != 0:
                     raise RuntimeError("Hugging Face download failed; verify repository access, revision, credentials, and network")
-                (self._model_path(model_id) / "snapshots" / revision / _SELECTIVE_SNAPSHOT_MARKER).unlink(missing_ok=True)
-                self._write_revision_ref(model_id, requested_revision, revision)
-                inventory = await asyncio.to_thread(self.inventory)
+                (self._model_path(model_id, drive_id=target_drive) / "snapshots" / revision / _SELECTIVE_SNAPSHOT_MARKER).unlink(missing_ok=True)
+                self._write_revision_ref(model_id, requested_revision, revision, drive_id=target_drive)
+                inventory = await asyncio.to_thread(self.inventory, target_drive)
                 model = next((item for item in inventory if item.get("model_id") == model_id
                               and self._has_revision(item, revision, requested_revision)), None)
                 if model is None:
                     raise RuntimeError("download finished without a complete requested revision")
                 return {"ok": True, "model_id": model_id, "revision": revision,
+                        "drive_id": target_drive,
                         "size_bytes": _nonnegative_int(model.get("size_bytes"))}
             # A dead CDN socket never raises. The finally block reaps this
             # writer (retrying a stop that transiently fails to confirm
@@ -1813,6 +1889,7 @@ class VirtualNAS:
         requested_revision: str | None = None,
         bandwidth_mbps: float | None = None,
         cluster_bandwidth_mbps: float | None = None,
+        drive_id: str | None = None,
     ) -> dict[str, Any]:
         """Download an exact subset of one immutable Hub revision.
 
@@ -1822,6 +1899,7 @@ class VirtualNAS:
         """
         model_id = validate_model_id(model_id)
         revision = validate_revision(revision)
+        target_drive = validate_drive_id(drive_id)
         if not _is_commit_sha(revision):
             raise ValueError("download revision must be an immutable Hugging Face commit SHA")
         requested_revision = validate_revision(requested_revision or revision)
@@ -1910,10 +1988,13 @@ class VirtualNAS:
             # whose socket throttle is scoped to that process; an unlimited
             # subset downloads here exactly as before.
             bytes_per_second = self._download_bandwidth_bytes_per_second(bandwidth_mbps)
+            lock_key = f"{target_drive}::{model_id}" if target_drive != DEFAULT_DRIVE_ID else model_id
             with self._download_locks_guard:
-                download_lock = self._download_locks.setdefault(model_id, threading.Lock())
+                download_lock = self._download_locks.setdefault(lock_key, threading.Lock())
             with download_lock:
-                repository = self._model_path(model_id)
+                target_hub = self._hub(target_drive)
+                target_hub.mkdir(parents=True, exist_ok=True)
+                repository = self._model_path(model_id, drive_id=target_drive)
                 # Same ownership repair as the full-snapshot download: Hub
                 # writes must not collide with root-written cache entries.
                 self._reclaim_if_foreign(repository)
@@ -1934,7 +2015,7 @@ class VirtualNAS:
                         )
                         for filename in missing
                     )
-                    free_bytes = self.free_bytes()
+                    free_bytes = self.free_bytes(target_drive)
                     required = download_required_free_bytes(
                         expected_bytes, cached_bytes,
                     )
@@ -1971,10 +2052,15 @@ class VirtualNAS:
                 if missing:
                     try:
                         if bytes_per_second > 0:
+                            selective_kwargs: dict[str, Any] = {
+                                "cluster_bandwidth_mbps": cluster_bandwidth_mbps,
+                            }
+                            if target_drive != DEFAULT_DRIVE_ID:
+                                selective_kwargs["drive_id"] = target_drive
                             self._run_selective_download_process(
                                 model_id, revision, missing, token,
                                 bytes_per_second,
-                                cluster_bandwidth_mbps=cluster_bandwidth_mbps,
+                                **selective_kwargs,
                             )
                         else:
                             for filename in missing:
@@ -1982,7 +2068,7 @@ class VirtualNAS:
                                     repo_id=model_id,
                                     filename=filename,
                                     revision=revision,
-                                    cache_dir=str(self._hub()),
+                                    cache_dir=str(target_hub),
                                     token=token or None,
                                 )
                     except Exception as exc:
@@ -2002,12 +2088,13 @@ class VirtualNAS:
                 ):
                     marker.unlink(missing_ok=True)
                 self._write_revision_ref(
-                    model_id, requested_revision, revision,
+                    model_id, requested_revision, revision, drive_id=target_drive,
                 )
                 return {
                     "ok": True,
                     "model_id": model_id,
                     "revision": revision,
+                    "drive_id": target_drive,
                     "size_bytes": sum(sizes.values()),
                     "files": selected,
                 }
@@ -2021,12 +2108,14 @@ class VirtualNAS:
 
     def has_model_files(
         self, model_id: str, revision: str, filenames: list[str],
+        drive_id: str | None = None,
     ) -> dict[str, Any]:
         """Report which selected files of one revision are already cached.
 
         A pure local filesystem check so the controller can decide between
         transferring an existing copy and seeding a fresh Hub download
-        without touching the network.
+        without touching the network. When ``drive_id`` is omitted, scans all
+        configured drives and prefers a drive that holds the complete file set.
         """
         model_id = validate_model_id(model_id)
         revision = validate_revision(revision)
@@ -2035,40 +2124,57 @@ class VirtualNAS:
         ))
         if not selected:
             raise ValueError("at least one repository file must be selected")
-        repository = self._model_path(model_id)
-        present = [
-            filename for filename in selected
-            if _safe_cached_snapshot_file(repository, revision, filename) is not None
-        ]
-        return {
-            "model_id": model_id,
-            "revision": revision,
-            "present_files": present,
-            "missing_files": [
-                filename for filename in selected if filename not in present
-            ],
-            "complete": not any(filename not in present for filename in selected),
-        }
+        candidate_drives = (
+            [find_drive(self.configured_drives(), drive_id)]
+            if drive_id is not None
+            else self.configured_drives()
+        )
+        best: dict[str, Any] | None = None
+        for drive in candidate_drives:
+            repository = self._model_path(model_id, drive_id=drive.id)
+            present = [
+                filename for filename in selected
+                if _safe_cached_snapshot_file(repository, revision, filename) is not None
+            ]
+            result = {
+                "model_id": model_id,
+                "revision": revision,
+                "drive_id": drive.id,
+                "present_files": present,
+                "missing_files": [
+                    filename for filename in selected if filename not in present
+                ],
+                "complete": not any(filename not in present for filename in selected),
+            }
+            if result["complete"]:
+                return result
+            if best is None or len(present) > len(best["present_files"]):
+                best = result
+        assert best is not None
+        return best
 
     def download_model(
         self, model_id: str, revision: str = "main", explicit_token: str | None = None,
         requested_revision: str | None = None,
+        drive_id: str | None = None,
     ) -> dict[str, Any]:
-        """Resume a Hub snapshot into this node's configured cache."""
+        """Resume a Hub snapshot into the specified (or primary) cache drive."""
         model_id = validate_model_id(model_id)
         revision = validate_revision(revision)
+        target_drive = validate_drive_id(drive_id)
         requested_revision = validate_revision(requested_revision or revision)
         token = str(
             explicit_token if explicit_token is not None else self._token_provider() or ""
         ).strip()
         existing = next((
-            item for item in self.inventory()
+            item for item in self.inventory(target_drive)
             if item.get("model_id") == model_id
             and self._has_revision(item, revision, requested_revision)
         ), None)
         if existing is not None:
             return {
                 "ok": True, "model_id": model_id, "revision": revision,
+                "drive_id": target_drive,
                 "size_bytes": _nonnegative_int(existing.get("size_bytes")),
             }
         try:
@@ -2077,34 +2183,37 @@ class VirtualNAS:
         except ImportError as exc:
             raise RuntimeError("huggingface-hub is required to download model weights") from exc
         try:
+            lock_key = f"{target_drive}::{model_id}" if target_drive != DEFAULT_DRIVE_ID else model_id
             with self._download_locks_guard:
-                download_lock = self._download_locks.setdefault(model_id, threading.Lock())
+                download_lock = self._download_locks.setdefault(lock_key, threading.Lock())
             # snapshot_download uses resumable temporary blobs and Hub file
             # locks. This additional per-process lock makes controller retries
             # idempotent when an earlier HTTP request is still unwinding.
             with download_lock:
+                target_hub = self._hub(target_drive)
+                target_hub.mkdir(parents=True, exist_ok=True)
                 # A previously served repository holds root-written hub
                 # metadata the unprivileged download cannot replace.
-                self._reclaim_if_foreign(self._model_path(model_id))
+                self._reclaim_if_foreign(self._model_path(model_id, drive_id=target_drive))
                 snapshot_download(
                     repo_id=model_id,
                     revision=revision,
-                    cache_dir=str(self._hub()),
+                    cache_dir=str(target_hub),
                     token=token or None,
                 )
                 (
-                    self._model_path(model_id) / "snapshots" / revision
+                    self._model_path(model_id, drive_id=target_drive) / "snapshots" / revision
                     / _SELECTIVE_SNAPSHOT_MARKER
                 ).unlink(missing_ok=True)
                 self._write_revision_ref(
-                    model_id, requested_revision, revision,
+                    model_id, requested_revision, revision, drive_id=target_drive,
                 )
         except Exception as exc:
             raise RuntimeError(
                 "Hugging Face download failed; verify repository access, revision, credentials, and network"
             ) from exc
         model = next((
-            item for item in self.inventory()
+            item for item in self.inventory(target_drive)
             if item.get("model_id") == model_id
             and self._has_revision(item, revision, requested_revision)
         ), None)
@@ -2112,23 +2221,170 @@ class VirtualNAS:
             raise RuntimeError("download finished without a complete requested revision")
         return {
             "ok": True, "model_id": model_id, "revision": revision,
+            "drive_id": target_drive,
             "size_bytes": _nonnegative_int(model.get("size_bytes")),
         }
 
-    def free_bytes(self) -> int | None:
-        """Free space on the filesystem hosting the model cache hub.
+    def free_bytes(self, drive_id: str | None = None) -> int | None:
+        """Free space on the filesystem hosting the requested cache hub.
 
         Measured at the hub path rather than "/" because the cache commonly
         lives on its own mount; None means the reading is unavailable.
+        Secondary drives fail closed when unmounted rather than walking up to
+        a parent filesystem.
         """
         try:
-            return _local_free_bytes(self._hub())
-        except (OSError, RuntimeError):
+            target = validate_drive_id(drive_id)
+            if target == DEFAULT_DRIVE_ID:
+                return _local_free_bytes(self._hub(target))
+            drive = find_drive(self.configured_drives(), target)
+            if not is_drive_available(drive):
+                return None
+            free_size, _ = drive_usage(
+                drive.hub_path.expanduser().resolve(),
+                allow_parent_fallback=False,
+            )
+            return free_size
+        except (OSError, RuntimeError, LookupError):
             return None
 
-    def inventory(self) -> list[dict[str, Any]]:
-        hub = self._hub()
+    def total_bytes(self, drive_id: str | None = None) -> int | None:
+        """Total capacity of the filesystem hosting the requested cache hub."""
+        try:
+            target = validate_drive_id(drive_id)
+            if target == DEFAULT_DRIVE_ID:
+                _, total = drive_usage(self._hub(target))
+                return total
+            drive = find_drive(self.configured_drives(), target)
+            if not is_drive_available(drive):
+                return None
+            _, total = drive_usage(
+                drive.hub_path.expanduser().resolve(),
+                allow_parent_fallback=False,
+            )
+            return total
+        except (OSError, RuntimeError, LookupError):
+            return None
+
+    def drives_inventory(self) -> list[dict[str, Any]]:
+        """Inventory every configured drive on this node (path-free)."""
+        configured = self.configured_drives()
+        fs_groups = drive_fs_group_map(configured)
+        result: list[dict[str, Any]] = []
+        for drive in configured:
+            if not is_drive_available(drive):
+                result.append({
+                    "id": drive.id,
+                    "label": drive.label,
+                    "is_primary": drive.is_primary,
+                    "available": False,
+                    "fs_group": fs_groups.get(drive.id),
+                    "free_size": None,
+                    "total_size": None,
+                    "models": [],
+                })
+                continue
+            hub = (
+                self._hub(DEFAULT_DRIVE_ID)
+                if drive.is_primary
+                else drive.hub_path.expanduser().resolve()
+            )
+            models = self._inventory_hub(
+                hub,
+                drive_id=drive.id,
+                drive_label=drive.label,
+                include_external=drive.is_primary,
+            )
+            free_size, total_size = drive_usage(
+                hub, allow_parent_fallback=drive.is_primary,
+            )
+            result.append({
+                "id": drive.id,
+                "label": drive.label,
+                "is_primary": drive.is_primary,
+                "available": True,
+                "fs_group": fs_groups.get(drive.id),
+                "free_size": free_size,
+                "total_size": total_size,
+                "models": models,
+            })
+        return result
+
+    def inventory(self, drive_id: str | None = None) -> list[dict[str, Any]]:
+        if drive_id is not None:
+            drive = find_drive(self.configured_drives(), drive_id)
+            if not is_drive_available(drive):
+                return []
+            hub = (
+                self._hub(DEFAULT_DRIVE_ID)
+                if drive.is_primary
+                else drive.hub_path.expanduser().resolve()
+            )
+            return self._inventory_hub(
+                hub,
+                drive_id=drive.id,
+                drive_label=drive.label,
+                include_external=drive.is_primary,
+            )
+        drives = self.configured_drives()
+        if len(drives) == 1:
+            primary = drives[0]
+            return self._inventory_hub(
+                self._hub(primary.id),
+                drive_id=primary.id,
+                drive_label=primary.label,
+                include_external=True,
+            )
+        # Aggregate across all configured drives for backward-compatible
+        # node-level callers: prefer a complete copy over a partial one, and
+        # primary over secondary when both are complete. Record all drives
+        # holding the model in ``drive_ids``.
+        aggregated: dict[str, dict[str, Any]] = {}
+        order: list[str] = []
+        for drive in drives:
+            if not is_drive_available(drive):
+                continue
+            hub = (
+                self._hub(DEFAULT_DRIVE_ID)
+                if drive.is_primary
+                else drive.hub_path.expanduser().resolve()
+            )
+            for model in self._inventory_hub(
+                hub,
+                drive_id=drive.id,
+                drive_label=drive.label,
+                include_external=drive.is_primary,
+            ):
+                mid = model["model_id"]
+                existing = aggregated.get(mid)
+                if existing is None:
+                    entry = dict(model)
+                    entry["drive_ids"] = [drive.id]
+                    aggregated[mid] = entry
+                    order.append(mid)
+                else:
+                    drive_ids = list(existing.get("drive_ids") or [existing.get("drive_id") or DEFAULT_DRIVE_ID])
+                    if drive.id not in drive_ids:
+                        drive_ids.append(drive.id)
+                    if existing.get("partial") and not model.get("partial"):
+                        entry = dict(model)
+                        entry["drive_ids"] = drive_ids
+                        aggregated[mid] = entry
+                    else:
+                        existing["drive_ids"] = drive_ids
+        return [aggregated[mid] for mid in order]
+
+    def _inventory_hub(
+        self,
+        hub: Path,
+        *,
+        drive_id: str = DEFAULT_DRIVE_ID,
+        drive_label: str = DEFAULT_DRIVE_LABEL,
+        include_external: bool = True,
+    ) -> list[dict[str, Any]]:
         if not hub.is_dir():
+            if not include_external:
+                return []
             return _external_comfyui_inventory(self._external_model_roots_provider())
         try:
             hub_device: int | None = os.stat(hub).st_dev or None
@@ -2376,7 +2632,11 @@ class VirtualNAS:
             embedding = embedding_descriptor(repository, snapshot_revisions)
             if embedding is not None:
                 model["embedding"] = embedding.public()
+            model["drive_id"] = drive_id
+            model["drive_label"] = drive_label
             models.append(model)
+        if not include_external:
+            return models
         external_models = _external_comfyui_inventory(
             self._external_model_roots_provider()
         )
@@ -2406,10 +2666,10 @@ class VirtualNAS:
                 }
         return models
 
-    def model_info(self, model_id: str) -> dict[str, Any]:
+    def model_info(self, model_id: str, drive_id: str | None = None) -> dict[str, Any]:
         model_id = validate_model_id(model_id)
         model = next(
-            (item for item in self.inventory() if item["model_id"] == model_id),
+            (item for item in self.inventory(drive_id) if item["model_id"] == model_id),
             None,
         )
         if model is None:
@@ -2421,33 +2681,39 @@ class VirtualNAS:
     ) -> CachedEmbedding | None:
         """Resolve one cached model into the snapshot an embedding worker loads.
 
-        This is the narrow, targeted lookup the serving path needs: it reads one
-        repository instead of scanning the whole cache, and it re-derives the
-        snapshot on the node that will actually run the model, so a revision the
-        controller observed in inventory is never taken on trust here.
+        Scans all configured drives (primary first) so embedding models stored
+        on secondary drives resolve without copying.
         """
-        repository = self._model_path(validate_model_id(model_id))
-        revisions = _complete_snapshot_revisions(repository)
-        if revision is not None:
-            # A revision that is no longer a complete snapshot is refused
-            # rather than silently replaced with a different one.
-            revisions = {revision} if revision in revisions else set()
-        return embedding_descriptor(repository, revisions)
+        validated = validate_model_id(model_id)
+        for drive in self.configured_drives():
+            repository = self._model_path(validated, drive_id=drive.id)
+            revisions = _complete_snapshot_revisions(repository)
+            if revision is not None:
+                revisions = {revision} if revision in revisions else set()
+            descriptor = embedding_descriptor(repository, revisions)
+            if descriptor is not None:
+                return descriptor
+        return None
 
-    def export_model(self, model_id: str) -> AsyncIterator[bytes]:
+    def export_model(
+        self, model_id: str, drive_id: str | None = None,
+    ) -> AsyncIterator[bytes]:
         model_id = validate_model_id(model_id)
-        repository = self._model_path(model_id)
+        source_drive = validate_drive_id(drive_id)
+        repository = self._model_path(model_id, drive_id=source_drive)
         external_files: dict[str, Path] | None = None
         if (
             not repository.is_dir() or repository.is_symlink()
             or not _is_complete_repository(repository)
         ):
-            # Fall back to an externally managed ComfyUI install: its files
-            # stream as a synthetic Hugging Face cache so the target imports a
-            # normal SparkDeck-managed copy. Re-resolved on every export.
-            external_files = _external_comfyui_bundle_files(
-                self._external_model_roots_provider(), model_id,
-            )
+            # Fall back to an externally managed ComfyUI install on the primary
+            # drive: its files stream as a synthetic Hugging Face cache so the
+            # target imports a normal SparkDeck-managed copy. Re-resolved on
+            # every export.
+            if source_drive == DEFAULT_DRIVE_ID:
+                external_files = _external_comfyui_bundle_files(
+                    self._external_model_roots_provider(), model_id,
+                )
             if external_files is None:
                 raise LookupError("cached model not found")
         self._reserve_stream(model_id)
@@ -2625,12 +2891,14 @@ class VirtualNAS:
         phase: Callable[[str], None] | None = None,
         cancel: asyncio.Event | None = None,
         registered: Callable[[tuple[int, int]], None] | None = None,
+        drive_id: str | None = None,
     ) -> dict[str, Any]:
         model_id = validate_model_id(model_id)
+        target_drive = validate_drive_id(drive_id)
         self._reserve_stream(model_id)
-        hub = self._hub()
+        hub = self._hub(target_drive)
         try:
-            free_bytes = self.free_bytes()
+            free_bytes = self.free_bytes(target_drive)
             if required_model_bytes is not None:
                 model_bytes = _nonnegative_int(required_model_bytes)
                 required_free = transfer_required_free_bytes(model_bytes)
@@ -2666,10 +2934,13 @@ class VirtualNAS:
                 await self._await_uncancelable(
                     asyncio.to_thread(
                         self._finalize_received_model,
-                        stage, root_name, phase, cancel, registered,
+                        stage, root_name, phase, cancel, registered, hub,
                     ),
                 )
-                return {"ok": True, "model_id": model_id, "bytes_received": received}
+                return {
+                    "ok": True, "model_id": model_id,
+                    "drive_id": target_drive, "bytes_received": received,
+                }
             finally:
                 shutil.rmtree(stage, ignore_errors=True)
         finally:
@@ -2684,9 +2955,11 @@ class VirtualNAS:
         coordinator_id: str,
         required_model_bytes: int | None = None,
         transfer_id: str | None = None,
+        target_drive_id: str | None = None,
     ) -> dict[str, Any]:
         """Pull raw model files from a source agent without controller relaying."""
         model_id = validate_model_id(model_id)
+        target_drive = validate_drive_id(target_drive_id)
         source_agent_url = str(source_agent_url or "").strip().rstrip("/")
         source_capability = str(source_capability or "").strip()
         transfer_id = str(transfer_id or "").strip()
@@ -2697,7 +2970,8 @@ class VirtualNAS:
             "status": "running", "phase": "receiving",
             "phase_started_at": time.time(), "bytes_transferred": 0,
             "cancel": asyncio.Event(), "done": asyncio.Event(),
-            "model_id": model_id, "destination_identity": None,
+            "model_id": model_id, "target_drive_id": target_drive,
+            "destination_identity": None,
         }
         self._peer_imports[transfer_id] = record
         url = f"{source_agent_url}/api/agent/virtual-nas/models/{quote(model_id, safe='')}/export-direct"
@@ -2735,6 +3009,7 @@ class VirtualNAS:
                             registered=lambda identity: record.__setitem__(
                                 "destination_identity", identity,
                             ),
+                            drive_id=target_drive,
                         )
                     finally:
                         cancel_watcher.cancel()
@@ -2775,7 +3050,9 @@ class VirtualNAS:
         identity = record.get("destination_identity")
         if identity is None:
             return
-        destination = self._model_path(record["model_id"])
+        destination = self._model_path(
+            record["model_id"], drive_id=record.get("target_drive_id"),
+        )
         try:
             destination_stat = await asyncio.to_thread(destination.lstat)
         except FileNotFoundError:
@@ -2809,13 +3086,16 @@ class VirtualNAS:
             record["phase_started_at"] = time.time()
 
     async def cancel_peer_import(
-        self, model_id: str, transfer_id: str,
+        self, model_id: str, transfer_id: str, *, drive_id: str | None = None,
     ) -> dict[str, Any]:
         model_id = validate_model_id(model_id)
         transfer_id = str(transfer_id or "")
         record = self._peer_imports.get(transfer_id)
-        destination = self._model_path(model_id)
         if record is None:
+            # When the in-memory record was already evicted, check the
+            # requested target drive (and fail closed if that drive cannot be
+            # inspected or still holds the repository).
+            destination = self._model_path(model_id, drive_id=drive_id)
             if destination.exists() or destination.is_symlink():
                 raise RuntimeError(
                     "direct transfer rollback cannot be confirmed"
@@ -2831,11 +3111,17 @@ class VirtualNAS:
         self._set_peer_import_phase(record, "canceled")
         return {"status": "canceled", "rollback_confirmed": True}
 
-    def issue_direct_export_capability(self, model_id: str, revision: str | None) -> str:
+    def issue_direct_export_capability(
+        self, model_id: str, revision: str | None, drive_id: str | None = None,
+    ) -> str:
         """Create a single-use, short-lived capability for a fabric peer pull."""
         model_id = validate_model_id(model_id)
+        source_drive = validate_drive_id(drive_id)
         revision = validate_revision(revision) if revision else None
-        model = next((item for item in self.inventory() if item.get("model_id") == model_id), None)
+        model = next(
+            (item for item in self.inventory(source_drive) if item.get("model_id") == model_id),
+            None,
+        )
         if (
             model is None
             or model.get("partial")
@@ -2843,15 +3129,16 @@ class VirtualNAS:
             or (revision and not self._has_revision(model, revision, revision))
         ):
             raise LookupError("source node does not have the complete requested revision")
-        repository = self._model_path(model_id)
+        repository = self._model_path(model_id, drive_id=source_drive)
         external_files = None
         if (
             not repository.is_dir() or repository.is_symlink()
             or not _is_complete_repository(repository)
         ):
-            external_files = _external_comfyui_bundle_files(
-                self._external_model_roots_provider(), model_id,
-            )
+            if source_drive == DEFAULT_DRIVE_ID:
+                external_files = _external_comfyui_bundle_files(
+                    self._external_model_roots_provider(), model_id,
+                )
             if external_files is None:
                 raise LookupError("cached model not found")
         _validate_file_stream_sources(
@@ -2859,7 +3146,8 @@ class VirtualNAS:
         )
         capability = secrets.token_urlsafe(32)
         self._direct_export_capabilities[hashlib.sha256(capability.encode()).hexdigest()] = {
-            "model_id": model_id, "revision": revision, "expires_at": time.monotonic() + 300,
+            "model_id": model_id, "revision": revision,
+            "drive_id": source_drive, "expires_at": time.monotonic() + 300,
         }
         return capability
 
@@ -2874,7 +3162,7 @@ class VirtualNAS:
             or time.monotonic() > float(grant.get("expires_at") or 0)
         ):
             raise PermissionError("direct transfer capability is invalid or expired")
-        return self.export_model(model_id)
+        return self.export_model(model_id, drive_id=grant.get("drive_id"))
 
     async def _receive_file_stream(
         self,
@@ -3017,6 +3305,7 @@ class VirtualNAS:
         phase: Callable[[str], None] | None = None,
         cancel: asyncio.Event | None = None,
         registered: Callable[[tuple[int, int]], None] | None = None,
+        target_hub: Path | None = None,
     ) -> None:
         extracted = stage / root_name
         if phase:
@@ -3027,7 +3316,7 @@ class VirtualNAS:
             raise ValueError("model stream does not contain a complete Hugging Face cache")
         if cancel is not None and cancel.is_set():
             raise TransferCanceled()
-        destination = self._hub() / root_name
+        destination = (target_hub if target_hub is not None else self._hub()) / root_name
         if destination.exists():
             raise FileExistsError("cached model already exists on target node")
         if phase:
@@ -3039,6 +3328,383 @@ class VirtualNAS:
         os.replace(extracted, destination)
         if registered:
             registered(identity)
+
+    @_transfer_operation
+    async def copy_model_between_drives(
+        self,
+        model_id: str,
+        source_drive_id: str,
+        target_drive_id: str,
+        *,
+        mode: str = "copy",
+        revision: str | None = None,
+        requested_revision: str | None = None,
+        progress: Callable[[int], None] | None = None,
+        phase: Callable[[str], None] | None = None,
+        cancel: asyncio.Event | None = None,
+        transfer_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Fast local disk-to-disk copy (or move) between two drives on this node.
+
+        Copies directly via OS file-to-file transfer into an atomic staging
+        directory on the destination drive, bypassing HTTP framing and network
+        overhead completely. In ``move`` mode, deletes the source copy only
+        after the destination repository has been atomically placed and verified.
+        """
+        model_id = validate_model_id(model_id)
+        source_drive = validate_drive_id(source_drive_id)
+        target_drive = validate_drive_id(target_drive_id)
+        if source_drive == target_drive:
+            raise ValueError("source and target drives must be different")
+        transfer_mode = str(mode or "copy").strip().lower()
+        if transfer_mode not in _VALID_TRANSFER_MODES:
+            raise ValueError("transfer mode must be 'copy' or 'move'")
+        revision = validate_revision(revision) if revision else None
+        requested_revision = (
+            validate_revision(requested_revision or revision)
+            if revision else None
+        )
+        source_hub = self._hub(source_drive)
+        target_hub = self._hub(target_drive)
+        source_repo = self._model_path(model_id, drive_id=source_drive)
+        external_files: dict[str, Path] | None = None
+        if (
+            not source_repo.is_dir() or source_repo.is_symlink()
+            or not _is_complete_repository(source_repo)
+        ):
+            # Support copying externally managed ComfyUI bundles from the
+            # primary drive into a SparkDeck-managed cache on another drive.
+            if source_drive == DEFAULT_DRIVE_ID:
+                external_files = _external_comfyui_bundle_files(
+                    self._external_model_roots_provider(), model_id,
+                )
+            if external_files is None:
+                raise LookupError("cached source model not found on source drive")
+            if transfer_mode == "move":
+                raise RuntimeError(
+                    "externally managed ComfyUI bundles can only be copied, not moved"
+                )
+        source_inventory = await asyncio.to_thread(self.inventory, source_drive)
+        source_model = next(
+            (
+                item for item in source_inventory
+                if item.get("model_id") == model_id
+                and (
+                    not revision
+                    or holds_requested_revision(item, revision, requested_revision)
+                )
+            ),
+            None,
+        )
+        if source_model is None or source_model.get("partial"):
+            raise LookupError("source drive does not have the complete requested revision")
+        if source_model.get("transferable") is False:
+            raise RuntimeError(
+                "model weights cannot be transferred from their current storage location"
+            )
+        model_size = _nonnegative_int(
+            source_model.get("transfer_size_bytes") or source_model.get("size_bytes")
+        )
+        if model_size <= 0:
+            raise RuntimeError("source drive did not report a usable cached model size")
+
+        target_root_name = _cache_name(model_id)
+        target_repo = target_hub / target_root_name
+        if target_repo.exists() or target_repo.is_symlink():
+            raise FileExistsError("cached model already exists on target drive")
+        free_bytes = await asyncio.to_thread(self.free_bytes, target_drive)
+        required_free = transfer_required_free_bytes(model_size)
+        if free_bytes is None or free_bytes < required_free:
+            raise RuntimeError(
+                f"target drive '{target_drive}' has insufficient free space "
+                f"({free_bytes or 0} bytes available; {required_free} bytes required)"
+            )
+
+        if transfer_mode == "move" and self._model_in_use_checker is not None:
+            if await self._model_in_use_checker(model_id, source_drive):
+                raise RuntimeError(
+                    "model is in use by a local deployment and cannot be moved"
+                )
+
+        record: dict[str, Any] | None = None
+        if transfer_id:
+            record = {
+                "status": "running",
+                "phase": "copying",
+                "phase_started_at": time.time(),
+                "bytes_transferred": 0,
+                "bytes_total": model_size,
+                "cancel": cancel or asyncio.Event(),
+                "done": asyncio.Event(),
+                "model_id": model_id,
+                "source_drive_id": source_drive,
+                "target_drive_id": target_drive,
+                "transfer_mode": transfer_mode,
+                "destination_identity": None,
+                "source_cleanup_started": False,
+                "committed": False,
+            }
+            cancel = record["cancel"]
+            self._local_transfers[transfer_id] = record
+
+        def set_phase(value: str) -> None:
+            if record is not None:
+                self._set_peer_import_phase(record, value)
+            if phase is not None:
+                phase(value)
+
+        def report_progress(total_copied: int) -> None:
+            if record is not None:
+                record["bytes_transferred"] = total_copied
+            if progress is not None:
+                progress(total_copied)
+
+        cancel_flag = threading.Event()
+        cancel_watcher: asyncio.Task | None = None
+        if cancel is not None:
+            async def watch_cancel() -> None:
+                await cancel.wait()
+                cancel_flag.set()
+            cancel_watcher = asyncio.create_task(watch_cancel())
+
+        self._reserve_stream(model_id)
+        try:
+            entries = await asyncio.to_thread(
+                self._whole_model_stream_entries, source_repo, external_files,
+            )
+            await asyncio.to_thread(_validate_file_stream_sources, entries)
+            target_hub.mkdir(parents=True, exist_ok=True)
+            stage = Path(tempfile.mkdtemp(prefix=".sparkdeck-vnas-local-", dir=target_hub))
+            try:
+                set_phase("copying")
+
+                def do_copy() -> int:
+                    copied = 0
+                    links: list[tuple[Path, str, str]] = []
+                    seen_files: set[Path] = set()
+                    for entry in entries:
+                        if cancel_flag.is_set():
+                            raise TransferCanceled()
+                        rel_path = _validate_file_stream_path(
+                            entry["path"], target_root_name,
+                        )
+                        destination = stage.joinpath(*rel_path.parts)
+                        entry_type = entry["type"]
+                        if entry_type == "directory":
+                            destination.mkdir(parents=True, exist_ok=True)
+                        elif entry_type in {"symlink", "hardlink"}:
+                            target = _validate_file_stream_link(
+                                rel_path, entry["target"], target_root_name,
+                            )
+                            links.append((destination, target, entry_type))
+                        elif entry_type == "file":
+                            destination.parent.mkdir(parents=True, exist_ok=True)
+                            mode_bits = int(entry.get("mode", 0o644)) & 0o777
+                            if "content" in entry:
+                                data = bytes(entry["content"])
+                                with _open_file_stream_destination(destination) as out:
+                                    out.write(data)
+                                    out.flush()
+                                copied += len(data)
+                                report_progress(copied)
+                            else:
+                                def on_chunk(delta: int) -> None:
+                                    nonlocal copied
+                                    copied += delta
+                                    report_progress(copied)
+                                _copy_file_fast(
+                                    entry["source"], destination,
+                                    cancel_flag=cancel_flag, on_bytes=on_chunk,
+                                )
+                            try:
+                                os.chmod(destination, mode_bits)
+                            except OSError:
+                                pass
+                            seen_files.add(destination)
+                        else:
+                            raise ValueError(f"unsupported local copy entry: {entry_type}")
+                    for destination, target, link_type in links:
+                        if cancel_flag.is_set():
+                            raise TransferCanceled()
+                        destination.parent.mkdir(parents=True, exist_ok=True)
+                        if destination.exists() or destination.is_symlink():
+                            raise ValueError("local copy link conflicts with another entry")
+                        if link_type == "hardlink":
+                            target_path = (destination.parent / Path(target)).resolve(strict=True)
+                            target_path.relative_to(stage.resolve(strict=True))
+                            os.link(target_path, destination)
+                        else:
+                            _create_file_stream_link(destination, target, stage)
+                    # Best-effort fsync of copied files before atomic swap.
+                    set_phase("syncing")
+                    for file_path in seen_files:
+                        if cancel_flag.is_set():
+                            raise TransferCanceled()
+                        try:
+                            fd = os.open(file_path, os.O_RDONLY)
+                            try:
+                                os.fsync(fd)
+                            finally:
+                                os.close(fd)
+                        except OSError:
+                            pass
+                    return copied
+
+                bytes_copied = await asyncio.to_thread(do_copy)
+                if cancel is not None and cancel.is_set():
+                    raise TransferCanceled()
+
+                destination_identity: list[tuple[int, int]] = []
+
+                def on_registered(identity: tuple[int, int]) -> None:
+                    destination_identity.append(identity)
+                    if record is not None:
+                        record["destination_identity"] = identity
+
+                await self._await_uncancelable(
+                    asyncio.to_thread(
+                        self._finalize_received_model,
+                        stage, target_root_name, set_phase, cancel, on_registered, target_hub,
+                    ),
+                )
+            finally:
+                shutil.rmtree(stage, ignore_errors=True)
+
+            if cancel is not None and cancel.is_set():
+                if record is not None:
+                    await self._rollback_peer_import_destination(record)
+                elif destination_identity:
+                    await self._await_uncancelable(
+                        asyncio.to_thread(shutil.rmtree, target_repo, True),
+                    )
+                raise TransferCanceled()
+
+            set_phase("verifying")
+            verified = await asyncio.to_thread(
+                lambda: any(
+                    item.get("model_id") == model_id
+                    and not item.get("partial")
+                    and (
+                        not revision
+                        or holds_requested_revision(item, revision, requested_revision)
+                    )
+                    for item in self.inventory(target_drive)
+                )
+            )
+            if not verified:
+                raise RuntimeError(
+                    "target drive did not verify the complete copied model"
+                )
+
+            if transfer_mode == "move":
+                # Check cancellation and active-deployment guard before
+                # removing the source cache; once source cleanup starts, the
+                # move is committed and the verified target must be preserved.
+                if cancel is not None and cancel.is_set():
+                    if record is not None:
+                        await self._rollback_peer_import_destination(record)
+                    elif destination_identity:
+                        await self._await_uncancelable(
+                            asyncio.to_thread(shutil.rmtree, target_repo, True),
+                        )
+                    raise TransferCanceled()
+                if self._model_in_use_checker is not None:
+                    if await self._model_in_use_checker(model_id, source_drive):
+                        if record is not None:
+                            await self._rollback_peer_import_destination(record)
+                        elif destination_identity:
+                            await self._await_uncancelable(
+                                asyncio.to_thread(shutil.rmtree, target_repo, True),
+                            )
+                        raise RuntimeError(
+                            "model is in use by a local deployment and cannot be moved"
+                        )
+                if record is not None:
+                    record["source_cleanup_started"] = True
+                    record["committed"] = True
+                set_phase("cleaning_source")
+                await self._await_uncancelable(
+                    asyncio.to_thread(
+                        self._delete_cached_repository, source_repo, source_hub,
+                    )
+                )
+
+            if record is not None:
+                record["status"] = "completed"
+                record["committed"] = True
+                record["bytes_transferred"] = max(bytes_copied, model_size)
+                set_phase("completed")
+            return {
+                "ok": True,
+                "model_id": model_id,
+                "source_drive_id": source_drive,
+                "target_drive_id": target_drive,
+                "transfer_mode": transfer_mode,
+                "bytes_transferred": max(bytes_copied, model_size),
+            }
+        except TransferCanceled:
+            if record is not None:
+                record["status"] = "canceled"
+            raise
+        finally:
+            if cancel_watcher is not None:
+                cancel_watcher.cancel()
+                await asyncio.gather(cancel_watcher, return_exceptions=True)
+            self._release_stream(model_id)
+            if record is not None:
+                if record["status"] == "running":
+                    record["status"] = "failed"
+                record["done"].set()
+                asyncio.get_running_loop().call_later(
+                    _PEER_IMPORT_TERMINAL_RETENTION_SECONDS,
+                    self._forget_local_transfer, transfer_id, record,
+                )
+
+    def _forget_local_transfer(
+        self, transfer_id: str, record: dict[str, Any],
+    ) -> None:
+        if self._local_transfers.get(transfer_id) is record:
+            self._local_transfers.pop(transfer_id, None)
+
+    def local_transfer_status(self, transfer_id: str) -> dict[str, Any]:
+        record = self._local_transfers.get(str(transfer_id or ""))
+        if record is None:
+            raise LookupError("local drive transfer is not active")
+        return {
+            "status": record["status"],
+            "bytes_transferred": record["bytes_transferred"],
+            "bytes_total": record.get("bytes_total", 0),
+            "phase": record.get("phase"),
+            "phase_started_at": record.get("phase_started_at"),
+        }
+
+    async def cancel_local_transfer(self, transfer_id: str) -> dict[str, Any]:
+        record = self._local_transfers.get(str(transfer_id or ""))
+        if record is None:
+            raise LookupError("local drive transfer is not active")
+        record["cancel"].set()
+        try:
+            await asyncio.wait_for(record["done"].wait(), timeout=30)
+        except TimeoutError as exc:
+            raise RuntimeError("local drive transfer has not confirmed cancellation") from exc
+        # Once a Move has entered source cleanup (or completed), the source
+        # copy is already being/has been removed; never roll back the verified
+        # target or both copies would be lost.
+        if (
+            record.get("transfer_mode") == "move"
+            and (record.get("committed") or record.get("source_cleanup_started"))
+        ):
+            return {
+                "status": "completed",
+                "committed": True,
+                "rollback_confirmed": False,
+                "bytes_transferred": record.get("bytes_transferred", 0),
+            }
+        if record.get("destination_identity") is not None:
+            await self._rollback_peer_import_destination(record)
+        record["status"] = "canceled"
+        self._set_peer_import_phase(record, "canceled")
+        return {"status": "canceled", "rollback_confirmed": True}
 
     def _selected_snapshot_entries(
         self, repository: Path, revision: str, filenames: list[str],
@@ -3159,6 +3825,7 @@ class VirtualNAS:
     def export_model_files(
         self, model_id: str, revision: str, filenames: list[str],
         requested_revision: str | None = None,
+        drive_id: str | None = None,
     ) -> AsyncIterator[bytes]:
         """Stream exactly one snapshot's selected files and blobs."""
         model_id = validate_model_id(model_id)
@@ -3169,7 +3836,7 @@ class VirtualNAS:
         ))
         if not selected:
             raise ValueError("at least one repository file must be selected")
-        repository = self._model_path(model_id)
+        repository = self._find_model_files_repository(model_id, revision, selected, drive_id)
         if not repository.is_dir() or repository.is_symlink():
             raise LookupError("cached model not found")
         entries, _ = self._selected_snapshot_entries(
@@ -3205,6 +3872,7 @@ class VirtualNAS:
         chunks: AsyncIterator[bytes],
         expected_bytes: int | None = None,
         required_model_bytes: int | None = None,
+        drive_id: str | None = None,
     ) -> dict[str, Any]:
         """Receive selected files directly, placing or merging them atomically.
 
@@ -3214,10 +3882,11 @@ class VirtualNAS:
         refs merged in without touching their existing content.
         """
         model_id = validate_model_id(model_id)
+        target_drive = validate_drive_id(drive_id)
         self._reserve_stream(model_id)
-        hub = self._hub()
+        hub = self._hub(target_drive)
         try:
-            free_bytes = self.free_bytes()
+            free_bytes = self.free_bytes(target_drive)
             if required_model_bytes is not None:
                 model_bytes = _nonnegative_int(required_model_bytes)
                 required_free = transfer_required_free_bytes(model_bytes)
@@ -3244,19 +3913,35 @@ class VirtualNAS:
                 )
                 await self._await_uncancelable(
                     asyncio.to_thread(
-                        self._place_or_merge_model_files, stage, root_name,
+                        self._place_or_merge_model_files, stage, root_name, hub,
                     ),
                 )
                 return {
-                    "ok": True, "model_id": model_id, "bytes_received": received,
+                    "ok": True, "model_id": model_id,
+                    "drive_id": target_drive, "bytes_received": received,
                 }
             finally:
                 shutil.rmtree(stage, ignore_errors=True)
         finally:
             self._release_stream(model_id)
 
+    def _find_model_files_repository(
+        self, model_id: str, revision: str, filenames: list[str],
+        drive_id: str | None = None,
+    ) -> Path:
+        if drive_id is not None:
+            return self._model_path(model_id, drive_id=drive_id)
+        for drive in self.configured_drives():
+            candidate = self._model_path(model_id, drive_id=drive.id)
+            if candidate.is_dir() and not candidate.is_symlink() and all(
+                _safe_cached_snapshot_file(candidate, revision, filename) is not None
+                for filename in filenames
+            ):
+                return candidate
+        return self._model_path(model_id)
+
     def _place_or_merge_model_files(
-        self, stage: Path, root_name: str,
+        self, stage: Path, root_name: str, target_hub: Path | None = None,
     ) -> None:
         extracted = stage / root_name
         if not extracted.is_dir() or extracted.is_symlink():
@@ -3267,7 +3952,7 @@ class VirtualNAS:
         ]
         if not snapshot_dirs:
             raise ValueError("model stream does not contain a snapshot")
-        destination = self._hub() / root_name
+        destination = (target_hub if target_hub is not None else self._hub()) / root_name
         if not destination.exists():
             # Capacity was gated before the stream started; the staging copy
             # is already part of that budget, so placement is a rename. The
@@ -3362,6 +4047,9 @@ class VirtualNAS:
         self, model_id: str, revision: str, filenames: list[str],
         source_node_id: str, target_node_id: str,
         requested_revision: str | None = None,
+        *,
+        source_drive_id: str | None = None,
+        target_drive_id: str | None = None,
     ) -> dict[str, Any]:
         """Stream one file-scoped snapshot subset between two cluster nodes.
 
@@ -3372,17 +4060,22 @@ class VirtualNAS:
         model_id = validate_model_id(model_id)
         revision = validate_revision(revision)
         requested_revision = validate_revision(requested_revision or revision)
+        source_drive = validate_drive_id(source_drive_id)
+        target_drive = validate_drive_id(target_drive_id)
         selected = list(dict.fromkeys(
             _validate_repo_relative_file(filename) for filename in filenames
         ))
         if not selected:
             raise ValueError("at least one repository file must be selected")
-        if source_node_id == target_node_id:
+        if source_node_id == target_node_id and source_drive == target_drive:
             return {"ok": True, "model_id": model_id, "bytes_transferred": 0}
         expected = await self._model_files_transfer_bytes(
             model_id, revision, selected, source_node_id,
+            drive_id=(source_drive if source_drive != DEFAULT_DRIVE_ID else None),
         )
-        target_storage = await self._node_storage(target_node_id)
+        target_storage = self._select_drive_storage(
+            await self._node_storage(target_node_id), target_drive,
+        )
         free_bytes = _optional_nonnegative_int(target_storage.get("free_size"))
         if free_bytes is None:
             raise RuntimeError("target node did not report free cache capacity")
@@ -3398,15 +4091,23 @@ class VirtualNAS:
         source: AsyncIterator[bytes] | None = None
         try:
             if source_node_id == LOCAL_NODE_ID:
+                export_kwargs = (
+                    {"drive_id": source_drive}
+                    if source_drive != DEFAULT_DRIVE_ID else {}
+                )
                 source = self.export_model_files(
                     model_id, revision, selected, requested_revision,
+                    **export_kwargs,
                 )
             else:
-                query = urlencode([
+                query_params = [
                     ("revision", revision),
                     ("requested_revision", requested_revision),
                     *[("files", filename) for filename in selected],
-                ])
+                ]
+                if source_drive != DEFAULT_DRIVE_ID:
+                    query_params.append(("drive_id", source_drive))
+                query = urlencode(query_params)
                 source_response = await self.node_registry.open_stream(
                     source_node_id, "GET",
                     f"{self._model_agent_path(model_id, 'files/export')}?{query}",
@@ -3417,12 +4118,20 @@ class VirtualNAS:
                     chunk_size=FILE_STREAM_CHUNK_BYTES,
                 )
             if target_node_id == LOCAL_NODE_ID:
+                import_kwargs = (
+                    {"drive_id": target_drive}
+                    if target_drive != DEFAULT_DRIVE_ID else {}
+                )
                 return await self.import_model_files(
                     model_id, source, required_model_bytes=expected,
+                    **import_kwargs,
                 )
+            import_path = self._model_agent_path(model_id, "files/import")
+            if target_drive != DEFAULT_DRIVE_ID:
+                import_path = f"{import_path}?{urlencode({'drive_id': target_drive})}"
             target_response = await self.node_registry.open_stream(
                 target_node_id, "PUT",
-                self._model_agent_path(model_id, "files/import"),
+                import_path,
                 content=source,
                 headers={
                     "Content-Type": FILE_STREAM_CONTENT_TYPE,
@@ -3432,7 +4141,9 @@ class VirtualNAS:
             )
             await _raise_remote_status(target_response, "target")
             await target_response.aread()
-            imported_storage = await self._node_storage(target_node_id)
+            imported_storage = self._select_drive_storage(
+                await self._node_storage(target_node_id), target_drive,
+            )
             if not any(
                 item.get("model_id") == model_id
                 for item in imported_storage.get("models") or []
@@ -3449,6 +4160,7 @@ class VirtualNAS:
 
     def estimate_model_files_bytes(
         self, model_id: str, revision: str, filenames: list[str],
+        drive_id: str | None = None,
     ) -> dict[str, Any]:
         """Report the byte total of the real files backing selected snapshot entries.
 
@@ -3462,7 +4174,9 @@ class VirtualNAS:
         ))
         if not selected:
             raise ValueError("at least one repository file must be selected")
-        repository = self._model_path(model_id)
+        repository = self._find_model_files_repository(
+            model_id, revision, selected, drive_id,
+        )
         entries, _ = self._selected_snapshot_entries(repository, revision, selected)
         total = 0
         seen: set[Path] = set()
@@ -3479,19 +4193,30 @@ class VirtualNAS:
     async def _model_files_transfer_bytes(
         self, model_id: str, revision: str, filenames: list[str],
         source_node_id: str,
+        *,
+        drive_id: str | None = None,
     ) -> int:
         if source_node_id == LOCAL_NODE_ID:
+            est_kwargs = (
+                {"drive_id": drive_id}
+                if drive_id is not None and drive_id != DEFAULT_DRIVE_ID
+                else {}
+            )
             result = await asyncio.to_thread(
                 self.estimate_model_files_bytes, model_id, revision, filenames,
+                **est_kwargs,
             )
             return _nonnegative_int(result["size_bytes"])
+        query_params = [
+            ("revision", revision),
+            *[("files", filename) for filename in filenames],
+        ]
+        if drive_id is not None and drive_id != DEFAULT_DRIVE_ID:
+            query_params.append(("drive_id", drive_id))
         result = await self.node_registry.request(
             source_node_id, "GET",
             f"{self._model_agent_path(model_id, 'files/size')}?"
-            + urlencode([
-                ("revision", revision),
-                *[("files", filename) for filename in filenames],
-            ]),
+            + urlencode(query_params),
             timeout=60,
         )
         size = _nonnegative_int((result or {}).get("size_bytes"))
@@ -3610,38 +4335,68 @@ class VirtualNAS:
         except Exception:
             return False
 
-    def delete_model(self, model_id: str) -> dict[str, Any]:
+    def delete_model(
+        self, model_id: str, drive_id: str | None = None,
+    ) -> dict[str, Any]:
         model_id = validate_storage_model_id(model_id)
         if self.model_in_transfer(model_id, LOCAL_NODE_ID):
             raise RuntimeError("model is in use by a virtual NAS transfer")
-        try:
-            repository = self._model_path(validate_model_id(model_id))
-        except ValueError:
-            # Non-Hub ComfyUI display identities are resolved only through
-            # the bounded external model roots below, never as cache paths.
-            repository = None
-        if repository is not None and repository.exists():
-            if repository.is_symlink() or not repository.is_dir():
-                raise ValueError("cached model repository is not a safe directory")
-            hub = self._hub()
-            if repository.resolve().parent != hub:
-                raise ValueError("model cache path escapes the Hugging Face hub")
-            external_roots = self._external_model_roots_provider()
-            has_external_copy = (
-                _external_comfyui_bundle_files(external_roots, model_id)
-                is not None
-                or bool(_external_comfyui_fallback_copies(
-                    external_roots, model_id,
-                ))
-            )
-            if (
-                _is_complete_repository(repository)
-                or not has_external_copy
-            ):
-                self._delete_cached_repository(repository, hub)
-                return {"ok": True, "model_id": model_id}
-            # The hub copy is partial residue while inventory displays the
-            # complete external install: delete the externally managed files.
+        target_drive = validate_drive_id(drive_id) if drive_id is not None else None
+        if target_drive is not None:
+            hub = self._hub(target_drive)
+            try:
+                repository = self._model_path(validate_model_id(model_id), drive_id=target_drive)
+            except ValueError:
+                repository = None
+            if repository is not None and repository.exists():
+                if repository.is_symlink() or not repository.is_dir():
+                    raise ValueError("cached model repository is not a safe directory")
+                if repository.resolve().parent != hub:
+                    raise ValueError("model cache path escapes the Hugging Face hub")
+                if target_drive != DEFAULT_DRIVE_ID:
+                    self._delete_cached_repository(repository, hub)
+                    return {"ok": True, "model_id": model_id, "drive_id": target_drive}
+                external_roots = self._external_model_roots_provider()
+                has_external_copy = (
+                    _external_comfyui_bundle_files(external_roots, model_id)
+                    is not None
+                    or bool(_external_comfyui_fallback_copies(
+                        external_roots, model_id,
+                    ))
+                )
+                if _is_complete_repository(repository) or not has_external_copy:
+                    self._delete_cached_repository(repository, hub)
+                    return {"ok": True, "model_id": model_id, "drive_id": target_drive}
+            if target_drive == DEFAULT_DRIVE_ID:
+                return self._delete_external_model(model_id)
+            raise LookupError("cached model not found")
+        # Legacy/unspecified drive_id: check primary first, then secondary drives.
+        for drive in self.configured_drives():
+            hub = drive.hub_path.expanduser().resolve()
+            try:
+                repository = self._model_path(validate_model_id(model_id), drive_id=drive.id)
+            except ValueError:
+                repository = None
+            if repository is not None and repository.exists():
+                if repository.is_symlink() or not repository.is_dir():
+                    raise ValueError("cached model repository is not a safe directory")
+                if repository.resolve().parent != hub:
+                    raise ValueError("model cache path escapes the Hugging Face hub")
+                if not drive.is_primary:
+                    self._delete_cached_repository(repository, hub)
+                    return {"ok": True, "model_id": model_id, "drive_id": drive.id}
+                external_roots = self._external_model_roots_provider()
+                has_external_copy = (
+                    _external_comfyui_bundle_files(external_roots, model_id)
+                    is not None
+                    or bool(_external_comfyui_fallback_copies(
+                        external_roots, model_id,
+                    ))
+                )
+                if _is_complete_repository(repository) or not has_external_copy:
+                    self._delete_cached_repository(repository, hub)
+                    return {"ok": True, "model_id": model_id, "drive_id": drive.id}
+                return self._delete_external_model(model_id)
         return self._delete_external_model(model_id)
 
     def _delete_cached_repository(self, repository: Path, hub: Path) -> None:
@@ -3779,11 +4534,22 @@ class VirtualNAS:
         workflow_id: str | None = None,
         workflow_node_ids: list[str] | None = None,
         requested_revision: str | None = None,
+        *,
+        source_drive_id: str | None = None,
+        target_drive_ids: dict[str, str] | None = None,
+        target_drive_id: str | None = None,
+        transfer_targets: list[dict[str, str]] | None = None,
+        mode: str = "copy",
     ) -> dict[str, Any]:
         async with self._queue_lock:
             return await self._queue_transfer(
                 model_id, source_node_id, target_node_ids, revision,
                 workflow_id, workflow_node_ids, requested_revision,
+                source_drive_id=source_drive_id,
+                target_drive_ids=target_drive_ids,
+                target_drive_id=target_drive_id,
+                transfer_targets=transfer_targets,
+                mode=mode,
             )
 
     async def _queue_transfer(
@@ -3792,6 +4558,12 @@ class VirtualNAS:
         workflow_id: str | None = None,
         workflow_node_ids: list[str] | None = None,
         requested_revision: str | None = None,
+        *,
+        source_drive_id: str | None = None,
+        target_drive_ids: dict[str, str] | None = None,
+        target_drive_id: str | None = None,
+        transfer_targets: list[dict[str, str]] | None = None,
+        mode: str = "copy",
     ) -> dict[str, Any]:
         if not self.enabled:
             raise RuntimeError("virtual NAS is disabled")
@@ -3801,21 +4573,63 @@ class VirtualNAS:
             validate_revision(requested_revision or revision)
             if revision else None
         )
+        transfer_mode = str(mode or "copy").strip().lower()
+        if transfer_mode not in _VALID_TRANSFER_MODES:
+            raise ValueError("transfer mode must be 'copy' or 'move'")
         source_node_id = str(source_node_id or LOCAL_NODE_ID)
-        targets = list(dict.fromkeys(str(value) for value in target_node_ids if value))
-        if not targets:
+        source_drive = (
+            validate_drive_id(source_drive_id)
+            if source_drive_id is not None else None
+        )
+        resolved_targets: list[tuple[str, str]] = []
+        seen_target_pairs: set[tuple[str, str]] = set()
+        if transfer_targets:
+            for item in transfer_targets:
+                node_val = str(item.get("node_id") or "").strip()
+                if not node_val:
+                    continue
+                drive_val = validate_drive_id(item.get("drive_id"))
+                pair = (node_val, drive_val)
+                if pair not in seen_target_pairs:
+                    seen_target_pairs.add(pair)
+                    resolved_targets.append(pair)
+        else:
+            drive_map = target_drive_ids or {}
+            for raw_node in target_node_ids:
+                node_val = str(raw_node or "").strip()
+                if not node_val:
+                    continue
+                drive_val = validate_drive_id(
+                    drive_map.get(node_val)
+                    if node_val in drive_map
+                    else target_drive_id
+                )
+                pair = (node_val, drive_val)
+                if pair not in seen_target_pairs:
+                    seen_target_pairs.add(pair)
+                    resolved_targets.append(pair)
+        if not resolved_targets:
             raise ValueError("target_node_ids must contain at least one node")
-        await self._validate_online_node(source_node_id)
+        if transfer_mode == "move" and len(resolved_targets) > 1:
+            raise ValueError("move transfers support only a single target drive")
+        source_status = await self._validate_online_node(source_node_id)
         target_statuses: dict[str, dict[str, Any]] = {}
-        for target in targets:
-            target_statuses[target] = await self._validate_online_node(target)
-            if target == source_node_id:
-                raise ValueError("source and target nodes must be different")
+        for target_node, _target_drive in resolved_targets:
+            if target_node not in target_statuses:
+                target_statuses[target_node] = (
+                    source_status
+                    if target_node == source_node_id
+                    else await self._validate_online_node(target_node)
+                )
         source_storage = await self._node_storage(source_node_id)
-        source_inventory = source_storage["models"]
+        if source_drive is not None:
+            source_drive_info = self._select_drive_storage(source_storage, source_drive)
+            source_candidates = source_drive_info["models"]
+        else:
+            source_candidates = source_storage["models"]
         source_model = next(
             (
-                item for item in source_inventory
+                item for item in source_candidates
                 if item.get("model_id") == model_id
                 and (not revision or holds_requested_revision(
                     item, revision, requested_revision,
@@ -3825,6 +4639,45 @@ class VirtualNAS:
         )
         if source_model is None:
             raise LookupError("cached source model revision not found")
+        if source_drive is None:
+            source_drive = validate_drive_id(source_model.get("drive_id"))
+        for target_node, target_drive in resolved_targets:
+            if target_node == source_node_id and target_drive == source_drive:
+                raise ValueError(
+                    "source and target nodes must be different"
+                    if source_drive == DEFAULT_DRIVE_ID and len(source_storage.get("drives") or []) <= 1
+                    else "source and target drives must be different"
+                )
+            if (
+                target_node == source_node_id
+                and source_node_id != LOCAL_NODE_ID
+                and VIRTUAL_NAS_MULTI_DRIVE_CAPABILITY
+                not in (source_status.get("capabilities") or [])
+            ):
+                raise RuntimeError(
+                    f"node '{source_status.get('name', source_node_id)}' must be updated "
+                    "before transferring between local drives"
+                )
+            if (
+                source_node_id != LOCAL_NODE_ID
+                and source_drive != DEFAULT_DRIVE_ID
+                and VIRTUAL_NAS_MULTI_DRIVE_CAPABILITY
+                not in (source_status.get("capabilities") or [])
+            ):
+                raise RuntimeError(
+                    f"node '{source_status.get('name', source_node_id)}' must be updated "
+                    "to export from a secondary drive"
+                )
+            if (
+                target_node != LOCAL_NODE_ID
+                and target_drive != DEFAULT_DRIVE_ID
+                and VIRTUAL_NAS_MULTI_DRIVE_CAPABILITY
+                not in (target_statuses[target_node].get("capabilities") or [])
+            ):
+                raise RuntimeError(
+                    f"node '{target_statuses[target_node].get('name', target_node)}' must be updated "
+                    "to import to a secondary drive"
+                )
         if source_model.get("partial"):
             raise RuntimeError("partial cached models cannot be transferred")
         if source_model.get("transferable") is False:
@@ -3838,51 +4691,64 @@ class VirtualNAS:
         if model_size <= 0:
             raise RuntimeError("source node did not report a usable cached model size")
         existing_targets: list[str] = []
-        target_storage: dict[str, dict[str, Any]] = {}
-        for target in targets:
+        node_storages: dict[str, dict[str, Any]] = {source_node_id: source_storage}
+        target_drive_storages: dict[tuple[str, str], dict[str, Any]] = {}
+        for target_node, target_drive in resolved_targets:
             duplicate = next((
                 job for job in self.jobs
                 if job["model_id"] == model_id
-                and job["target_node_id"] == target
+                and job["target_node_id"] == target_node
+                and validate_drive_id(job.get("target_drive_id")) == target_drive
                 and job["status"] in _ACTIVE_TRANSFER_STATES
             ), None)
             if duplicate:
                 raise ValueError(
                     f"an active model preparation for '{model_id}' to node "
-                    f"'{target}' already exists"
+                    f"'{target_node}' already exists"
                 )
-            storage = await self._node_storage(target)
-            target_storage[target] = storage
-            target_inventory = storage["models"]
+            storage = node_storages.get(target_node)
+            if storage is None:
+                storage = await self._node_storage(target_node)
+                node_storages[target_node] = storage
+            drive_storage = self._select_drive_storage(storage, target_drive)
+            target_drive_storages[(target_node, target_drive)] = drive_storage
             if any(
-                item.get("model_id") == model_id for item in target_inventory
+                item.get("model_id") == model_id for item in drive_storage["models"]
             ):
-                existing_targets.append(target)
+                label = (
+                    f"{target_node}:{target_drive}"
+                    if target_drive != DEFAULT_DRIVE_ID else target_node
+                )
+                existing_targets.append(label)
         if existing_targets:
             raise FileExistsError(
                 f"cached model already exists on target node(s): {', '.join(existing_targets)}"
             )
         required_free = transfer_required_free_bytes(model_size)
-        for target in target_statuses:
-            raw_free = target_storage[target].get("free_size")
+        for target_node, target_drive in resolved_targets:
+            raw_free = target_drive_storages[(target_node, target_drive)].get("free_size")
             free_bytes = None if raw_free is None else _nonnegative_int(raw_free)
             if free_bytes is None:
                 raise RuntimeError(
-                    f"target node '{target}' did not report free disk capacity"
+                    f"target node '{target_node}' did not report free disk capacity"
                 )
             if free_bytes < required_free:
                 raise RuntimeError(
-                    f"target node '{target}' has insufficient free disk space "
+                    f"target node '{target_node}' has insufficient free disk space "
                     f"({free_bytes} bytes available; {required_free} bytes required "
                     "for direct file staging)"
                 )
 
         created = time.time()
         jobs = []
-        for target in targets:
+        for target_node, target_drive in resolved_targets:
             job = {
                 "id": str(uuid.uuid4()), "kind": "transfer", "model_id": model_id,
-                "source_node_id": source_node_id, "target_node_id": target,
+                "source_node_id": source_node_id,
+                "source_drive_id": source_drive,
+                "target_node_id": target_node,
+                "target_drive_id": target_drive,
+                "transfer_mode": transfer_mode,
                 "revision": revision,
                 "requested_revision": requested_revision,
                 "depends_on_job_id": None,
@@ -3916,6 +4782,8 @@ class VirtualNAS:
         require_partial_cache: bool = False,
         download_cache_baseline_bytes: int | None = None,
         files: list[str] | None = None,
+        target_drive_ids: dict[str, str] | None = None,
+        source_drive_id: str | None = None,
     ) -> dict[str, Any]:
         async with self._queue_lock:
             return await self._queue_download_and_transfer(
@@ -3924,6 +4792,8 @@ class VirtualNAS:
                 workflow_node_ids, additional_download_node_ids,
                 source_node_id, requested_revision, require_partial_cache,
                 download_cache_baseline_bytes, files,
+                target_drive_ids=target_drive_ids,
+                source_drive_id=source_drive_id,
             )
 
     async def _queue_download_and_transfer(
@@ -3941,6 +4811,8 @@ class VirtualNAS:
         require_partial_cache: bool = False,
         download_cache_baseline_bytes: int | None = None,
         files: list[str] | None = None,
+        target_drive_ids: dict[str, str] | None = None,
+        source_drive_id: str | None = None,
     ) -> dict[str, Any]:
         """Persist resumable Hub downloads and any dependent NAS fan-out.
 
@@ -3965,6 +4837,11 @@ class VirtualNAS:
             ))
             if not selected_files:
                 raise ValueError("at least one repository file must be selected")
+        drive_map = {
+            str(k): validate_drive_id(v)
+            for k, v in (target_drive_ids or {}).items()
+            if k
+        }
         download_node_id = str(download_node_id or LOCAL_NODE_ID)
         download_nodes = list(dict.fromkeys([
             download_node_id,
@@ -3990,28 +4867,58 @@ class VirtualNAS:
             raise ValueError("source node cannot also be a transfer target")
 
         for node_id in download_nodes:
-            await self._validate_download_node(node_id)
+            status = await self._validate_download_node(node_id)
+            target_drive = drive_map.get(node_id, DEFAULT_DRIVE_ID)
+            if (
+                node_id != LOCAL_NODE_ID
+                and target_drive != DEFAULT_DRIVE_ID
+                and VIRTUAL_NAS_MULTI_DRIVE_CAPABILITY
+                not in (status.get("capabilities") or [])
+            ):
+                raise RuntimeError(
+                    f"node '{status.get('name', node_id)}' must be updated "
+                    "before downloading to a secondary drive"
+                )
         if targets and transfer_source not in download_nodes:
             await self._validate_online_node(transfer_source)
         for target in targets:
-            await self._validate_online_node(target)
+            status = await self._validate_online_node(target)
+            target_drive = drive_map.get(target, DEFAULT_DRIVE_ID)
+            if (
+                target != LOCAL_NODE_ID
+                and target_drive != DEFAULT_DRIVE_ID
+                and VIRTUAL_NAS_MULTI_DRIVE_CAPABILITY
+                not in (status.get("capabilities") or [])
+            ):
+                raise RuntimeError(
+                    f"node '{status.get('name', target)}' must be updated "
+                    "before transferring to a secondary drive"
+                )
 
-        active_targets = {
-            job["target_node_id"]
+        active_target_pairs = {
+            (job["target_node_id"], validate_drive_id(job.get("target_drive_id")))
             for job in self.jobs
             if job.get("model_id") == model_id
             and job.get("status") in _ACTIVE_TRANSFER_STATES
         }
-        requested_targets = {*download_nodes, *targets}
-        duplicate_targets = sorted(active_targets & requested_targets)
-        if duplicate_targets:
+        requested_pairs = {
+            (node_id, drive_map.get(node_id, DEFAULT_DRIVE_ID))
+            for node_id in (*download_nodes, *targets)
+        }
+        duplicate_nodes = sorted({
+            node_id for node_id, drive_id in (active_target_pairs & requested_pairs)
+        })
+        if duplicate_nodes:
             raise ValueError(
                 "an active model preparation already exists for node(s): "
-                + ", ".join(duplicate_targets)
+                + ", ".join(duplicate_nodes)
             )
 
         for node_id in download_nodes:
-            download_storage = await self._node_storage(node_id)
+            target_drive = drive_map.get(node_id, DEFAULT_DRIVE_ID)
+            download_storage = self._select_drive_storage(
+                await self._node_storage(node_id), target_drive,
+            )
             cached_model = next((
                 item for item in download_storage["models"]
                 if item.get("model_id") == model_id
@@ -4024,13 +4931,6 @@ class VirtualNAS:
                     f"partial model cache no longer exists on node '{node_id}'"
                 )
             if selected_files is not None and node_id == download_node_id:
-                # File-scoped credit only when the cache's selective marker
-                # recorded exactly the requested set; another quantization
-                # of the same revision must not pre-fill this download's
-                # progress or capacity credit. The baseline pins the cache
-                # size at queue time so the live overlay can attribute this
-                # job's own byte growth even after the marker becomes the
-                # union of both selections.
                 baseline = _nonnegative_int((cached_model or {}).get("size_bytes"))
                 cached_bytes = min(
                     expected_bytes,
@@ -4070,21 +4970,36 @@ class VirtualNAS:
                 )
 
         transfer_bytes = expected_bytes
+        resolved_source_drive = (
+            validate_drive_id(source_drive_id)
+            if source_drive_id is not None
+            else drive_map.get(transfer_source, DEFAULT_DRIVE_ID)
+        )
         if targets and transfer_source not in download_nodes:
             source_storage = await self._node_storage(transfer_source)
+            source_candidates = (
+                self._select_drive_storage(source_storage, resolved_source_drive)["models"]
+                if source_drive_id is not None
+                else source_storage["models"]
+            )
             source_model = next((
-                item for item in source_storage["models"]
+                item for item in source_candidates
                 if item.get("model_id") == model_id
                 and holds_requested_revision(item, revision, requested_revision)
             ), None)
             if source_model is None:
                 raise LookupError("cached source model revision not found")
+            if source_drive_id is None:
+                resolved_source_drive = validate_drive_id(source_model.get("drive_id"))
             transfer_bytes = _nonnegative_int(source_model.get("size_bytes"))
             if transfer_bytes <= 0:
                 raise RuntimeError("source node did not report a usable cached model size")
         transfer_required = transfer_required_free_bytes(transfer_bytes)
         for target in targets:
-            storage = await self._node_storage(target)
+            target_drive = drive_map.get(target, DEFAULT_DRIVE_ID)
+            storage = self._select_drive_storage(
+                await self._node_storage(target), target_drive,
+            )
             if any(item.get("model_id") == model_id for item in storage["models"]):
                 raise FileExistsError(
                     f"cached model already exists on target node '{target}'"
@@ -4103,7 +5018,11 @@ class VirtualNAS:
         created = time.time()
         jobs = [{
             "id": str(uuid.uuid4()), "kind": "download", "model_id": model_id,
-            "source_node_id": "huggingface", "target_node_id": node_id,
+            "source_node_id": "huggingface",
+            "source_drive_id": DEFAULT_DRIVE_ID,
+            "target_node_id": node_id,
+            "target_drive_id": drive_map.get(node_id, DEFAULT_DRIVE_ID),
+            "transfer_mode": "copy",
             "revision": revision, "depends_on_job_id": None,
             "requested_revision": requested_revision,
             "require_partial_cache": bool(require_partial_cache),
@@ -4129,7 +5048,11 @@ class VirtualNAS:
         for target in targets:
             jobs.append({
                 "id": str(uuid.uuid4()), "kind": "transfer", "model_id": model_id,
-                "source_node_id": transfer_source, "target_node_id": target,
+                "source_node_id": transfer_source,
+                "source_drive_id": resolved_source_drive,
+                "target_node_id": target,
+                "target_drive_id": drive_map.get(target, DEFAULT_DRIVE_ID),
+                "transfer_mode": "copy",
                 "revision": revision,
                 "requested_revision": requested_revision,
                 "depends_on_job_id": (
@@ -4368,42 +5291,145 @@ class VirtualNAS:
             )
         return status
 
+    def _record_node_fs_groups(
+        self, node_id: str, drives: list[dict[str, Any]],
+    ) -> None:
+        """Map each drive on *node_id* to its canonical filesystem drive ID."""
+        group_owner: dict[Any, str] = {}
+        mapping: dict[str, str] = {}
+        for drive in drives:
+            d_id = validate_drive_id(drive.get("id"))
+            fg = drive.get("fs_group")
+            if fg is None:
+                mapping[d_id] = d_id
+            elif fg in group_owner:
+                mapping[d_id] = group_owner[fg]
+            else:
+                group_owner[fg] = d_id
+                mapping[d_id] = d_id
+        self._node_drive_fs_groups[node_id] = mapping
+
     async def _node_storage(self, node_id: str) -> dict[str, Any]:
         if node_id == LOCAL_NODE_ID:
+            drives = await asyncio.to_thread(self.drives_inventory)
+            self._record_node_fs_groups(LOCAL_NODE_ID, drives)
+            models = await asyncio.to_thread(self.inventory)
+            primary_free = (
+                drives[0].get("free_size")
+                if drives else await asyncio.to_thread(self.free_bytes)
+            )
             return {
-                "models": await asyncio.to_thread(self.inventory),
-                "free_size": await asyncio.to_thread(self.free_bytes),
+                "models": models,
+                "free_size": primary_free,
+                "drives": drives,
             }
         payload = await self.node_registry.request(
             node_id, "GET", "/api/agent/virtual-nas/inventory", timeout=30,
         )
+        models = list((payload or {}).get("models") or [])
+        free_size = (payload or {}).get("free_size")
+        raw_drives = (payload or {}).get("drives")
+        if isinstance(raw_drives, list) and raw_drives:
+            drives = [dict(item) for item in raw_drives if isinstance(item, dict)]
+        else:
+            drives = [{
+                "id": DEFAULT_DRIVE_ID,
+                "label": DEFAULT_DRIVE_LABEL,
+                "is_primary": True,
+                "free_size": free_size,
+                "total_size": None,
+                "models": models,
+            }]
+        self._record_node_fs_groups(node_id, drives)
         return {
-            "models": list((payload or {}).get("models") or []),
-            "free_size": (payload or {}).get("free_size"),
+            "models": models,
+            "free_size": free_size,
+            "drives": drives,
         }
 
     @staticmethod
-    def _job_endpoints(job: dict[str, Any]) -> frozenset[str]:
-        """Cluster nodes one queue job occupies for as long as it runs.
+    def _select_drive_storage(
+        storage: dict[str, Any], drive_id: str | None = None,
+    ) -> dict[str, Any]:
+        target_drive = validate_drive_id(drive_id)
+        drives = storage.get("drives") or []
+        for drive in drives:
+            if str(drive.get("id") or DEFAULT_DRIVE_ID) == target_drive:
+                return drive
+        if target_drive == DEFAULT_DRIVE_ID:
+            return {
+                "id": DEFAULT_DRIVE_ID,
+                "label": DEFAULT_DRIVE_LABEL,
+                "is_primary": True,
+                "free_size": storage.get("free_size"),
+                "total_size": None,
+                "models": list(storage.get("models") or []),
+            }
+        raise LookupError(f"storage drive '{target_drive}' not found on node")
 
-        A Hub download reads from Hugging Face instead of a paired node, so it
-        occupies only the node that receives the weights.
-        """
-        endpoints = {job["target_node_id"]}
+    @staticmethod
+    def _endpoint_key(node_id: str, drive_id: str | None = None) -> str:
+        drive = validate_drive_id(drive_id)
+        return node_id if drive == DEFAULT_DRIVE_ID else f"{node_id}::{drive}"
+
+    def _resolve_endpoint_key(self, node_id: str, drive_id: str | None = None) -> str:
+        """Resolve a scheduling endpoint, collapsing drives sharing a filesystem."""
+        drive = validate_drive_id(drive_id)
+        if node_id == LOCAL_NODE_ID:
+            configured = self.configured_drives()
+            fs_groups = drive_fs_group_map(configured)
+            target_group = fs_groups.get(drive)
+            if target_group is not None:
+                for cfg in configured:
+                    if fs_groups.get(cfg.id) == target_group:
+                        drive = cfg.id
+                        break
+        else:
+            drive = self._node_drive_fs_groups.get(node_id, {}).get(drive, drive)
+        return self._endpoint_key(node_id, drive)
+
+    def _resolved_job_endpoints(self, job: dict[str, Any]) -> frozenset[str]:
+        """Filesystem-aware endpoints one queue job occupies while running."""
+        endpoints = {
+            self._resolve_endpoint_key(
+                job["target_node_id"], job.get("target_drive_id"),
+            )
+        }
         source = job.get("source_node_id")
         if source and job.get("kind") != "download":
-            endpoints.add(source)
+            endpoints.add(
+                self._resolve_endpoint_key(source, job.get("source_drive_id"))
+            )
+        return frozenset(endpoints)
+
+    @classmethod
+    def _job_endpoints(cls, job: dict[str, Any]) -> frozenset[str]:
+        """Cluster (node, drive) endpoints one queue job occupies while running.
+
+        A Hub download reads from Hugging Face instead of a paired node, so it
+        occupies only the receiving (node, drive). Same-machine local transfers
+        occupy both their source and destination drives without blocking
+        unrelated drives on the same machine.
+        """
+        endpoints = {
+            cls._endpoint_key(job["target_node_id"], job.get("target_drive_id"))
+        }
+        source = job.get("source_node_id")
+        if source and job.get("kind") != "download":
+            endpoints.add(
+                cls._endpoint_key(source, job.get("source_drive_id"))
+            )
         return frozenset(endpoints)
 
     def _busy_nodes(self) -> set[str]:
-        """Cluster nodes already occupied by a running job at either endpoint."""
+        """Endpoints already occupied by a running job."""
         busy: set[str] = set()
         for endpoints in self._active_endpoints.values():
             busy |= endpoints
         return busy
 
     def _next_queue_job(self, busy: set[str]) -> dict[str, Any] | None:
-        """Oldest queued job whose dependency and cluster nodes are free."""
+        """Oldest queued job whose dependency and drive endpoints are free."""
         for candidate in self.jobs:
             if candidate["status"] != "queued":
                 continue
@@ -4421,7 +5447,7 @@ class VirtualNAS:
                     continue
                 if dependency["status"] != "completed":
                     continue
-            if self._job_endpoints(candidate) & busy:
+            if self._resolved_job_endpoints(candidate) & busy:
                 continue
             return candidate
         return None
@@ -4429,22 +5455,22 @@ class VirtualNAS:
     async def _dispatch_loop(self) -> None:
         try:
             while True:
-                for target, task in list(self._active.items()):
+                for active_key, task in list(self._active.items()):
                     if task.done():
-                        self._active.pop(target, None)
-                        self._active_endpoints.pop(target, None)
-                # Jobs on independent node pairs copy at the same time. A job
-                # waits while any node it names is already copying, so one
-                # node's disk and link still carry a single transfer.
+                        self._active.pop(active_key, None)
+                        self._active_endpoints.pop(active_key, None)
+                # Jobs on independent (node, filesystem) endpoints run concurrently.
                 while not self._update_reserved:
                     job = self._next_queue_job(self._busy_nodes())
                     if job is None:
                         break
-                    target = job["target_node_id"]
+                    active_key = self._resolve_endpoint_key(
+                        job["target_node_id"], job.get("target_drive_id"),
+                    )
                     runner = self._run_download if job.get("kind") == "download" else self._run_transfer
                     task = asyncio.create_task(runner(job))
-                    self._active[target] = task
-                    self._active_endpoints[target] = self._job_endpoints(job)
+                    self._active[active_key] = task
+                    self._active_endpoints[active_key] = self._resolved_job_endpoints(job)
                     task.add_done_callback(lambda _task: self._wake.set())
                 self._wake.clear()
                 try:
@@ -4475,17 +5501,11 @@ class VirtualNAS:
         if not selected:
             raise ValueError("download job does not name any selected repository file")
         revision = job.get("revision") or "main"
+        target_drive = validate_drive_id(job.get("target_drive_id"))
         if job.get("require_partial_cache"):
-            # A queued or restart-recovered resume must fail as stale when
-            # its own selection vanished — even if another quantization of
-            # the same repository still holds a partial — instead of
-            # re-downloading the whole selection from scratch. Marker
-            # presence, not byte count: a failed attempt writes the marker
-            # before any blob bytes and remains a valid resumable partial.
-            # Artifact pulls set require_partial_cache=False precisely
-            # because they may start with none of the selected bytes
-            # present.
-            storage = await self._node_storage(job["target_node_id"])
+            storage = self._select_drive_storage(
+                await self._node_storage(job["target_node_id"]), target_drive,
+            )
             cached_model = next((
                 item for item in storage["models"]
                 if item.get("model_id") == job["model_id"]
@@ -4497,9 +5517,14 @@ class VirtualNAS:
         requested_revision = job.get("requested_revision") or revision
         bandwidth_mbps = self._download_bandwidth_mbps()
         if job["target_node_id"] == LOCAL_NODE_ID:
+            dl_kwargs: dict[str, Any] = {
+                "explicit_token": token,
+                "requested_revision": requested_revision,
+            }
+            if target_drive != DEFAULT_DRIVE_ID:
+                dl_kwargs["drive_id"] = target_drive
             operation = self.download_model_files_checked(
-                job["model_id"], revision, selected,
-                explicit_token=token, requested_revision=requested_revision,
+                job["model_id"], revision, selected, **dl_kwargs,
             )
         else:
             download_status = await self._validate_download_node(
@@ -4511,6 +5536,15 @@ class VirtualNAS:
                 "hf_token": token,
                 "files": selected,
             }
+            if target_drive != DEFAULT_DRIVE_ID:
+                if VIRTUAL_NAS_MULTI_DRIVE_CAPABILITY not in (
+                    download_status.get("capabilities") or []
+                ):
+                    raise RuntimeError(
+                        f"node '{download_status.get('name', job['target_node_id'])}' "
+                        "must be updated before downloading to a secondary drive"
+                    )
+                json_body["drive_id"] = target_drive
             if VIRTUAL_NAS_DOWNLOAD_BANDWIDTH_CAPABILITY in (
                 download_status.get("capabilities") or []
             ):
@@ -4571,7 +5605,10 @@ class VirtualNAS:
             if job.get("selected_files"):
                 await self._download_selected_files(job, token)
                 return
-            storage = await self._node_storage(job["target_node_id"])
+            target_drive = validate_drive_id(job.get("target_drive_id"))
+            storage = self._select_drive_storage(
+                await self._node_storage(job["target_node_id"]), target_drive,
+            )
             already_complete = next((
                 item for item in storage["models"]
                 if item.get("model_id") == job["model_id"]
@@ -4610,7 +5647,9 @@ class VirtualNAS:
                 # Re-read the authoritative cache filesystem after the Hub
                 # metadata call so both operands of the capacity gate are
                 # current when the download actually begins.
-                storage = await self._node_storage(job["target_node_id"])
+                storage = self._select_drive_storage(
+                    await self._node_storage(job["target_node_id"]), target_drive,
+                )
                 cached_model = next((
                     item for item in storage["models"]
                     if item.get("model_id") == job["model_id"]
@@ -4671,6 +5710,7 @@ class VirtualNAS:
                     job.get("revision") or "main", token,
                     job.get("requested_revision") or job.get("revision") or "main",
                     operation_id=job["id"],
+                    drive_id=target_drive,
                 )
                 cancel_writer = lambda: self.cancel_download_operation(job["id"])
             else:
@@ -4683,6 +5723,15 @@ class VirtualNAS:
                     ),
                     "hf_token": token,
                 }
+                if target_drive != DEFAULT_DRIVE_ID:
+                    if VIRTUAL_NAS_MULTI_DRIVE_CAPABILITY not in (
+                        download_status.get("capabilities") or []
+                    ):
+                        raise RuntimeError(
+                            f"node '{download_status.get('name', job['target_node_id'])}' "
+                            "must be updated before downloading to a secondary drive"
+                        )
+                    download_body["drive_id"] = target_drive
                 if VIRTUAL_NAS_DOWNLOAD_BANDWIDTH_CAPABILITY in (
                     download_status.get("capabilities") or []
                 ):
@@ -4815,8 +5864,15 @@ class VirtualNAS:
         source = None
         tracked_stream = None
         peer_operation: asyncio.Task | None = None
+        local_remote_operation: asyncio.Task | None = None
+        source_drive = validate_drive_id(job.get("source_drive_id"))
+        target_drive = validate_drive_id(job.get("target_drive_id"))
+        transfer_mode = "move" if job.get("transfer_mode") == "move" else "copy"
+        same_node = job["source_node_id"] == job["target_node_id"]
         try:
-            source_storage = await self._node_storage(job["source_node_id"])
+            source_storage = self._select_drive_storage(
+                await self._node_storage(job["source_node_id"]), source_drive,
+            )
             source_model = next((
                 item for item in source_storage["models"]
                 if item.get("model_id") == job["model_id"]
@@ -4840,7 +5896,9 @@ class VirtualNAS:
             if actual_size <= 0:
                 raise RuntimeError("source node did not report a usable cached model size")
             job["bytes_total"] = actual_size
-            target_storage = await self._node_storage(job["target_node_id"])
+            target_storage = self._select_drive_storage(
+                await self._node_storage(job["target_node_id"]), target_drive,
+            )
             if any(
                 item.get("model_id") == job["model_id"]
                 for item in target_storage["models"]
@@ -4855,8 +5913,99 @@ class VirtualNAS:
                     f"target node has insufficient free cache space "
                     f"({free_bytes} bytes available; {required} bytes required)"
                 )
-            if job["source_node_id"] == LOCAL_NODE_ID:
-                source = self.export_model(job["model_id"])
+
+            if same_node:
+                if source_drive == target_drive:
+                    raise ValueError("source and target drives must be different")
+                if job["target_node_id"] == LOCAL_NODE_ID:
+                    def on_local_progress(copied: int) -> None:
+                        job["bytes_transferred"] = min(actual_size, copied)
+                        self._save_progress(job)
+
+                    def on_local_phase(phase_name: str) -> None:
+                        if phase_name != job.get("phase"):
+                            job["phase"] = phase_name
+                            job["phase_started_at"] = time.time()
+                            self._save()
+
+                    result = await self.copy_model_between_drives(
+                        job["model_id"],
+                        source_drive,
+                        target_drive,
+                        mode=transfer_mode,
+                        revision=job.get("revision"),
+                        requested_revision=job.get("requested_revision") or job.get("revision"),
+                        progress=on_local_progress,
+                        phase=on_local_phase,
+                        cancel=event,
+                    )
+                    job["bytes_transferred"] = max(
+                        actual_size,
+                        _nonnegative_int((result or {}).get("bytes_transferred")),
+                    )
+                else:
+                    local_remote_operation = asyncio.create_task(
+                        self.node_registry.request(
+                            job["target_node_id"], "POST",
+                            self._model_agent_path(job["model_id"], "local-transfer"),
+                            json_body={
+                                "source_drive_id": source_drive,
+                                "target_drive_id": target_drive,
+                                "mode": transfer_mode,
+                                "revision": job.get("revision"),
+                                "requested_revision": (
+                                    job.get("requested_revision") or job.get("revision")
+                                ),
+                                "transfer_id": job["id"],
+                            },
+                            timeout=3600,
+                        )
+                    )
+                    while not local_remote_operation.done():
+                        try:
+                            await asyncio.wait_for(event.wait(), timeout=0.25)
+                        except TimeoutError:
+                            pass
+                        if event.is_set():
+                            raise TransferCanceled()
+                        try:
+                            status = await self.node_registry.request(
+                                job["target_node_id"], "GET",
+                                self._model_agent_path(
+                                    job["model_id"], f"local-transfers/{job['id']}",
+                                ),
+                                timeout=5,
+                            )
+                            job["bytes_transferred"] = min(
+                                actual_size,
+                                _nonnegative_int((status or {}).get("bytes_transferred")),
+                            )
+                            phase = str((status or {}).get("phase") or "")
+                            if phase and phase != job.get("phase"):
+                                job["phase"] = phase
+                                job["phase_started_at"] = (
+                                    (status or {}).get("phase_started_at") or time.time()
+                                )
+                            self._save_progress(job)
+                        except Exception:
+                            pass
+                    result = await local_remote_operation
+                    if event.is_set():
+                        # If a remote Move already completed (source deleted),
+                        # treat it as committed so we never roll back the only
+                        # remaining copy.
+                        if not (
+                            transfer_mode == "move"
+                            and (result or {}).get("ok") is True
+                        ):
+                            raise TransferCanceled()
+                    job["bytes_transferred"] = max(
+                        actual_size,
+                        _nonnegative_int((result or {}).get("bytes_transferred")),
+                    )
+                source = None
+            elif job["source_node_id"] == LOCAL_NODE_ID:
+                source = self.export_model(job["model_id"], drive_id=source_drive)
             else:
                 direct_source = None
                 direct_target = None
@@ -4894,23 +6043,29 @@ class VirtualNAS:
                     and VIRTUAL_NAS_DIRECT_TRANSFER_CAPABILITY
                     in (source_status.get("capabilities") or [])
                 ):
+                    cap_body: dict[str, Any] = {"revision": job.get("revision")}
+                    if source_drive != DEFAULT_DRIVE_ID:
+                        cap_body["drive_id"] = source_drive
                     capability_result = await self.node_registry.request(
                         job["source_node_id"], "POST",
                         self._model_agent_path(job["model_id"], "export-capability"),
-                        json_body={"revision": job.get("revision")}, timeout=30,
+                        json_body=cap_body, timeout=30,
                     )
                     source_capability = str((capability_result or {}).get("capability") or "")
                     if not source_capability:
                         raise RuntimeError("source did not issue a direct transfer capability")
+                    peer_body: dict[str, Any] = {
+                        "source_agent_url": direct_source,
+                        "source_capability": source_capability,
+                        "model_bytes": actual_size,
+                        "transfer_id": job["id"],
+                    }
+                    if target_drive != DEFAULT_DRIVE_ID:
+                        peer_body["target_drive_id"] = target_drive
                     peer_operation = asyncio.create_task(self.node_registry.request(
                         job["target_node_id"], "POST",
                         self._model_agent_path(job["model_id"], "import-from-peer"),
-                        json_body={
-                            "source_agent_url": direct_source,
-                            "source_capability": source_capability,
-                            "model_bytes": actual_size,
-                            "transfer_id": job["id"],
-                        },
+                        json_body=peer_body,
                         timeout=3600,
                     ))
                     while not peer_operation.done():
@@ -4944,9 +6099,12 @@ class VirtualNAS:
                     job["phase_started_at"] = time.time()
                     source = None
                 else:
+                    export_path = self._model_agent_path(job["model_id"], "export")
+                    if source_drive != DEFAULT_DRIVE_ID:
+                        export_path = f"{export_path}?{urlencode({'drive_id': source_drive})}"
                     source_response = await self.node_registry.open_stream(
                         job["source_node_id"], "GET",
-                        self._model_agent_path(job["model_id"], "export"),
+                        export_path,
                         timeout=3600, use_fabric=True,
                     )
                     await _raise_remote_status(source_response, "source")
@@ -4978,11 +6136,15 @@ class VirtualNAS:
                 await self.import_model(
                     job["model_id"], tracked_stream,
                     required_model_bytes=actual_size,
+                    drive_id=target_drive,
                 )
             else:
+                import_path = self._model_agent_path(job["model_id"], "import")
+                if target_drive != DEFAULT_DRIVE_ID:
+                    import_path = f"{import_path}?{urlencode({'drive_id': target_drive})}"
                 target_response = await self.node_registry.open_stream(
                     job["target_node_id"], "PUT",
-                    self._model_agent_path(job["model_id"], "import"),
+                    import_path,
                     content=tracked_stream,
                     headers={
                         "Content-Type": FILE_STREAM_CONTENT_TYPE,
@@ -4995,7 +6157,9 @@ class VirtualNAS:
             job["phase"] = "verifying"
             job["phase_started_at"] = time.time()
             self._save()
-            imported_storage = await self._node_storage(job["target_node_id"])
+            imported_storage = self._select_drive_storage(
+                await self._node_storage(job["target_node_id"]), target_drive,
+            )
             imported_model = next((
                 item for item in imported_storage["models"]
                 if item.get("model_id") == job["model_id"]
@@ -5006,8 +6170,37 @@ class VirtualNAS:
             ), None)
             if imported_model is None:
                 raise RuntimeError("target did not report the complete requested revision")
-            if event.is_set() or job["status"] == "canceled":
+            if not (same_node and transfer_mode == "move") and (
+                event.is_set() or job["status"] == "canceled"
+            ):
                 raise TransferCanceled()
+            if transfer_mode == "move" and not same_node:
+                if (
+                    job["source_node_id"] == LOCAL_NODE_ID
+                    and self._model_in_use_checker is not None
+                    and await self._model_in_use_checker(job["model_id"], source_drive)
+                ):
+                    raise RuntimeError(
+                        "model is in use by a local deployment and cannot be moved"
+                    )
+                job["phase"] = "cleaning_source"
+                job["phase_started_at"] = time.time()
+                self._save()
+                if job["source_node_id"] == LOCAL_NODE_ID:
+                    source_hub = self._hub(source_drive)
+                    source_repo = self._model_path(job["model_id"], drive_id=source_drive)
+                    await self._await_uncancelable(
+                        asyncio.to_thread(
+                            self._delete_cached_repository, source_repo, source_hub,
+                        )
+                    )
+                else:
+                    delete_path = f"/api/agent/virtual-nas/models/{quote(job['model_id'], safe='')}"
+                    if source_drive != DEFAULT_DRIVE_ID:
+                        delete_path = f"{delete_path}?{urlencode({'drive_id': source_drive})}"
+                    await self.node_registry.request(
+                        job["source_node_id"], "DELETE", delete_path, timeout=60,
+                    )
             job["status"] = "completed"
             job["phase"] = "completed"
             job["phase_started_at"] = time.time()
@@ -5015,13 +6208,58 @@ class VirtualNAS:
             job["completed_at"] = time.time()
         except TransferCanceled:
             rollback_error = None
-            if peer_operation is not None:
+            committed_remote_move: dict[str, Any] | None = None
+            if local_remote_operation is not None:
                 try:
                     confirmation = await self.node_registry.request(
                         job["target_node_id"], "DELETE",
                         self._model_agent_path(
-                            job["model_id"], f"peer-imports/{job['id']}",
+                            job["model_id"], f"local-transfers/{job['id']}",
                         ),
+                        timeout=60,
+                    )
+                    if (
+                        (confirmation or {}).get("status") == "completed"
+                        and (confirmation or {}).get("committed") is True
+                    ):
+                        committed_remote_move = confirmation
+                    elif not (
+                        (confirmation or {}).get("status") == "canceled"
+                        and (confirmation or {}).get("rollback_confirmed") is True
+                    ):
+                        raise RuntimeError(
+                            "target did not confirm local drive transfer rollback"
+                        )
+                except Exception as exc:
+                    rollback_error = exc
+                finally:
+                    if not local_remote_operation.done():
+                        local_remote_operation.cancel()
+                    await asyncio.gather(local_remote_operation, return_exceptions=True)
+            if committed_remote_move is not None:
+                job["status"] = "completed"
+                job["phase"] = "completed"
+                job["phase_started_at"] = time.time()
+                job["bytes_transferred"] = max(
+                    actual_size,
+                    _nonnegative_int(committed_remote_move.get("bytes_transferred")),
+                )
+                job["bytes_total"] = job["bytes_transferred"]
+                job["completed_at"] = time.time()
+                job["error"] = None
+                return
+            if peer_operation is not None:
+                try:
+                    cancel_peer_path = self._model_agent_path(
+                        job["model_id"], f"peer-imports/{job['id']}",
+                    )
+                    if target_drive != DEFAULT_DRIVE_ID:
+                        cancel_peer_path = (
+                            f"{cancel_peer_path}?{urlencode({'drive_id': target_drive})}"
+                        )
+                    confirmation = await self.node_registry.request(
+                        job["target_node_id"], "DELETE",
+                        cancel_peer_path,
                         timeout=60,
                     )
                     if not (
@@ -5083,6 +6321,52 @@ class VirtualNAS:
     @staticmethod
     def _model_agent_path(model_id: str, action: str) -> str:
         return f"/api/agent/virtual-nas/models/{quote(model_id, safe='')}/{action}"
+
+
+def _copy_file_fast(
+    source: Path,
+    destination: Path,
+    *,
+    cancel_flag: threading.Event | None = None,
+    on_bytes: Callable[[int], None] | None = None,
+    chunk_size: int = FILE_STREAM_CHUNK_BYTES,
+) -> int:
+    """Copy one file directly on the local host with chunked progress.
+
+    Uses ``os.copy_file_range`` on Linux when available (kernel-side copy
+    without userspace buffer round-trips) and falls back cleanly to large-chunk
+    buffered reads/writes across filesystems and platforms.
+    """
+    copy_file_range = getattr(os, "copy_file_range", None)
+    total = 0
+    with source.open("rb") as src, _open_file_stream_destination(destination) as dst:
+        use_cfr = copy_file_range is not None
+        src_fd = src.fileno()
+        dst_fd = dst.fileno()
+        while True:
+            if cancel_flag is not None and cancel_flag.is_set():
+                raise TransferCanceled()
+            if use_cfr:
+                try:
+                    copied = copy_file_range(src_fd, dst_fd, chunk_size)
+                except OSError:
+                    use_cfr = False
+                else:
+                    if copied == 0:
+                        break
+                    total += copied
+                    if on_bytes is not None:
+                        on_bytes(copied)
+                    continue
+            chunk = src.read(chunk_size)
+            if not chunk:
+                break
+            dst.write(chunk)
+            total += len(chunk)
+            if on_bytes is not None:
+                on_bytes(len(chunk))
+        dst.flush()
+    return total
 
 
 async def _raise_remote_status(response: Any, role: str) -> None:

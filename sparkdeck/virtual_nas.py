@@ -48,6 +48,7 @@ from .storage_drives import (
     DEFAULT_DRIVE_ID,
     DEFAULT_DRIVE_LABEL,
     StorageDriveConfig,
+    drive_fs_group_map,
     drive_usage,
     find_drive,
     is_drive_available,
@@ -778,6 +779,7 @@ class VirtualNAS:
         self._dispatcher: asyncio.Task | None = None
         self._active: dict[str, asyncio.Task] = {}
         self._active_endpoints: dict[str, frozenset[str]] = {}
+        self._node_drive_fs_groups: dict[str, dict[str, str]] = {}
         self._direct_export_capabilities: dict[str, dict[str, Any]] = {}
         self._peer_imports: dict[str, dict[str, Any]] = {}
         self._local_transfers: dict[str, dict[str, Any]] = {}
@@ -2266,14 +2268,17 @@ class VirtualNAS:
 
     def drives_inventory(self) -> list[dict[str, Any]]:
         """Inventory every configured drive on this node (path-free)."""
+        configured = self.configured_drives()
+        fs_groups = drive_fs_group_map(configured)
         result: list[dict[str, Any]] = []
-        for drive in self.configured_drives():
+        for drive in configured:
             if not is_drive_available(drive):
                 result.append({
                     "id": drive.id,
                     "label": drive.label,
                     "is_primary": drive.is_primary,
                     "available": False,
+                    "fs_group": fs_groups.get(drive.id),
                     "free_size": None,
                     "total_size": None,
                     "models": [],
@@ -2298,6 +2303,7 @@ class VirtualNAS:
                 "label": drive.label,
                 "is_primary": drive.is_primary,
                 "available": True,
+                "fs_group": fs_groups.get(drive.id),
                 "free_size": free_size,
                 "total_size": total_size,
                 "models": models,
@@ -5285,9 +5291,28 @@ class VirtualNAS:
             )
         return status
 
+    def _record_node_fs_groups(
+        self, node_id: str, drives: list[dict[str, Any]],
+    ) -> None:
+        """Map each drive on *node_id* to its canonical filesystem drive ID."""
+        group_owner: dict[Any, str] = {}
+        mapping: dict[str, str] = {}
+        for drive in drives:
+            d_id = validate_drive_id(drive.get("id"))
+            fg = drive.get("fs_group")
+            if fg is None:
+                mapping[d_id] = d_id
+            elif fg in group_owner:
+                mapping[d_id] = group_owner[fg]
+            else:
+                group_owner[fg] = d_id
+                mapping[d_id] = d_id
+        self._node_drive_fs_groups[node_id] = mapping
+
     async def _node_storage(self, node_id: str) -> dict[str, Any]:
         if node_id == LOCAL_NODE_ID:
             drives = await asyncio.to_thread(self.drives_inventory)
+            self._record_node_fs_groups(LOCAL_NODE_ID, drives)
             models = await asyncio.to_thread(self.inventory)
             primary_free = (
                 drives[0].get("free_size")
@@ -5315,6 +5340,7 @@ class VirtualNAS:
                 "total_size": None,
                 "models": models,
             }]
+        self._record_node_fs_groups(node_id, drives)
         return {
             "models": models,
             "free_size": free_size,
@@ -5345,6 +5371,36 @@ class VirtualNAS:
     def _endpoint_key(node_id: str, drive_id: str | None = None) -> str:
         drive = validate_drive_id(drive_id)
         return node_id if drive == DEFAULT_DRIVE_ID else f"{node_id}::{drive}"
+
+    def _resolve_endpoint_key(self, node_id: str, drive_id: str | None = None) -> str:
+        """Resolve a scheduling endpoint, collapsing drives sharing a filesystem."""
+        drive = validate_drive_id(drive_id)
+        if node_id == LOCAL_NODE_ID:
+            configured = self.configured_drives()
+            fs_groups = drive_fs_group_map(configured)
+            target_group = fs_groups.get(drive)
+            if target_group is not None:
+                for cfg in configured:
+                    if fs_groups.get(cfg.id) == target_group:
+                        drive = cfg.id
+                        break
+        else:
+            drive = self._node_drive_fs_groups.get(node_id, {}).get(drive, drive)
+        return self._endpoint_key(node_id, drive)
+
+    def _resolved_job_endpoints(self, job: dict[str, Any]) -> frozenset[str]:
+        """Filesystem-aware endpoints one queue job occupies while running."""
+        endpoints = {
+            self._resolve_endpoint_key(
+                job["target_node_id"], job.get("target_drive_id"),
+            )
+        }
+        source = job.get("source_node_id")
+        if source and job.get("kind") != "download":
+            endpoints.add(
+                self._resolve_endpoint_key(source, job.get("source_drive_id"))
+            )
+        return frozenset(endpoints)
 
     @classmethod
     def _job_endpoints(cls, job: dict[str, Any]) -> frozenset[str]:
@@ -5391,7 +5447,7 @@ class VirtualNAS:
                     continue
                 if dependency["status"] != "completed":
                     continue
-            if self._job_endpoints(candidate) & busy:
+            if self._resolved_job_endpoints(candidate) & busy:
                 continue
             return candidate
         return None
@@ -5403,18 +5459,18 @@ class VirtualNAS:
                     if task.done():
                         self._active.pop(active_key, None)
                         self._active_endpoints.pop(active_key, None)
-                # Jobs on independent (node, drive) endpoints run concurrently.
+                # Jobs on independent (node, filesystem) endpoints run concurrently.
                 while not self._update_reserved:
                     job = self._next_queue_job(self._busy_nodes())
                     if job is None:
                         break
-                    active_key = self._endpoint_key(
+                    active_key = self._resolve_endpoint_key(
                         job["target_node_id"], job.get("target_drive_id"),
                     )
                     runner = self._run_download if job.get("kind") == "download" else self._run_transfer
                     task = asyncio.create_task(runner(job))
                     self._active[active_key] = task
-                    self._active_endpoints[active_key] = self._job_endpoints(job)
+                    self._active_endpoints[active_key] = self._resolved_job_endpoints(job)
                     task.add_done_callback(lambda _task: self._wake.set())
                 self._wake.clear()
                 try:

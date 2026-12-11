@@ -116,6 +116,47 @@ def is_drive_available(drive: StorageDriveConfig) -> bool:
         return False
 
 
+def drive_fs_group_map(drives: list[StorageDriveConfig]) -> dict[str, int]:
+    """Assign an opaque filesystem-group integer to each configured drive.
+
+    Drives residing on the same underlying filesystem (identical ``st_dev``)
+    receive the same group ID so the transfer scheduler serializes jobs sharing
+    one disk's capacity instead of double-booking free space concurrently.
+    Raw device IDs are never exposed.
+    """
+    dev_to_group: dict[int, int] = {}
+    groups: dict[str, int] = {}
+    next_group = 0
+    for drive in drives:
+        probe: Path | None = None
+        if drive.hub_path.is_dir():
+            probe = drive.hub_path
+        elif drive.path.is_dir():
+            probe = drive.path
+        elif drive.is_primary:
+            cur = drive.path.expanduser()
+            while not cur.exists() and cur.parent != cur:
+                cur = cur.parent
+            if cur.exists():
+                probe = cur
+        st_dev: int | None = None
+        if probe is not None:
+            try:
+                dev = os.stat(probe).st_dev
+                if dev:
+                    st_dev = int(dev)
+            except OSError:
+                st_dev = None
+        if st_dev is not None and st_dev in dev_to_group:
+            groups[drive.id] = dev_to_group[st_dev]
+        else:
+            groups[drive.id] = next_group
+            if st_dev is not None:
+                dev_to_group[st_dev] = next_group
+            next_group += 1
+    return groups
+
+
 def validate_drive_id(drive_id: str | None) -> str:
     """Validate and normalize an optional drive ID (defaulting to primary)."""
     if drive_id is None:

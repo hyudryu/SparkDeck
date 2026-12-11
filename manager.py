@@ -3580,6 +3580,10 @@ class Manager:
                     if job.get("kind") == "download"
                     and job.get("model_id") == model_id
                     and job.get("target_node_id") == node_id
+                    and (
+                        explicit_drive is None
+                        or validate_drive_id(job.get("target_drive_id")) == explicit_drive
+                    )
                     and job.get("status") in {"failed", "canceled", "cancelled"}
                     and (
                         job.get("download_attempted_at") is not None
@@ -3708,12 +3712,22 @@ class Manager:
             model_id, requested_revision,
         )
         resolved_revision = str(resolution.get("resolved_revision") or "")
+        selective_resume_kwargs = (
+            {"drive_id": explicit_drive} if explicit_drive is not None else {}
+        )
         selective_resume = await self._selective_resume_files(
             model_id, node_id, resolved_revision,
+            **selective_resume_kwargs,
+        )
+        preflight_drive_kwargs = (
+            {"target_drive_ids": {node_id: explicit_drive}}
+            if explicit_drive is not None and explicit_drive != DEFAULT_DRIVE_ID
+            else {}
         )
         preflight = await self.virtual_nas_transfer_preflight(
             model_id, requested_revision, resolution,
             files=selective_resume,
+            **preflight_drive_kwargs,
         )
         target = next((
             item for item in preflight["targets"] if item["node_id"] == node_id
@@ -3850,24 +3864,46 @@ class Manager:
 
     async def _selective_resume_files(
         self, model_id: str, node_id: str, resolved_revision: str,
+        *, drive_id: str | None = None,
     ) -> list[str] | None:
         """Return the selected file set of a selective partial cache, if any."""
         nodes = await self.model_cache_inventory()
         entry = next((
             item for item in nodes if str(item.get("id")) == node_id
         ), None)
-        model = next((
-            item for item in (entry or {}).get("models", [])
-            if item.get("model_id") == model_id
-        ), None)
-        selective = (model or {}).get("selective_files_by_revision")
-        if not isinstance(selective, dict):
+        if entry is None:
             return None
-        files = selective.get(resolved_revision)
-        if not isinstance(files, list):
-            return None
-        cleaned = [str(value) for value in files if isinstance(value, str) and value]
-        return cleaned or None
+        target_drive = validate_drive_id(drive_id) if drive_id is not None else None
+        raw_drives = entry.get("drives")
+        candidate_models: list[dict] = []
+        if target_drive is not None and isinstance(raw_drives, list) and raw_drives:
+            drive_entry = next(
+                (
+                    d for d in raw_drives
+                    if isinstance(d, dict) and validate_drive_id(d.get("id")) == target_drive
+                ),
+                None,
+            )
+            candidate_models = list((drive_entry or {}).get("models") or [])
+        else:
+            candidate_models = list(entry.get("models") or [])
+            if isinstance(raw_drives, list):
+                for d in raw_drives:
+                    if isinstance(d, dict):
+                        candidate_models.extend(d.get("models") or [])
+        for model in candidate_models:
+            if model.get("model_id") != model_id:
+                continue
+            selective = model.get("selective_files_by_revision")
+            if not isinstance(selective, dict):
+                continue
+            files = selective.get(resolved_revision)
+            if not isinstance(files, list):
+                continue
+            cleaned = [str(value) for value in files if isinstance(value, str) and value]
+            if cleaned:
+                return cleaned
+        return None
 
     async def node_supports_capability(self, node_id: str, capability: str) -> bool:
         """Report whether one node's live agent advertises one capability.

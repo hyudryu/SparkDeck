@@ -892,6 +892,107 @@ class LaunchResolutionAndApiTests(unittest.IsolatedAsyncioTestCase):
             nvme2_models = [m["model_id"] for m in nas.inventory("nvme2")]
             self.assertIn("Comfy-Org/MiniMax-Music-3", nvme2_models)
 
+    async def test_selective_resume_uses_target_drive_when_primary_has_older_complete(self):
+        old_rev = "1" * 40
+        new_rev = "2" * 40
+        mgr = manager_module.Manager.__new__(manager_module.Manager)
+        mgr.settings = {"virtual_nas_enabled": True}
+        mgr.node_supports_selective_downloads = AsyncMock(return_value=True)
+        mgr.virtual_nas = Mock()
+        mgr.virtual_nas.list_transfers.return_value = {"items": []}
+        mgr.virtual_nas.estimate_download_size = AsyncMock(return_value=10_000)
+        mgr.virtual_nas.estimate_selected_files_size = AsyncMock(return_value=1_000)
+        mgr.virtual_nas.queue_download_and_transfer = AsyncMock(return_value={
+            "job_ids": ["job-sel-nvme2"],
+            "jobs": [{
+                "id": "job-sel-nvme2", "kind": "download", "model_id": "org/gguf",
+                "source_node_id": "huggingface", "target_node_id": "local",
+                "target_drive_id": "nvme2", "revision": new_rev,
+                "requested_revision": "main",
+                "selected_files": ["Q4/model.gguf"],
+                "status": "queued", "bytes_total": 1_000, "bytes_transferred": 200,
+                "created_at": 1.0,
+            }],
+        })
+        mgr.model_cache_inventory = AsyncMock(return_value=[{
+            "id": "local", "name": "Controller", "online": True,
+            "cache_free_size": 10**10, "free_size": 10**10, "total_size": 10**11,
+            "virtual_nas_download_capable": True, "multi_drive_capable": True,
+            # Node-level aggregated models prefers the older complete primary copy.
+            "models": [{
+                "model_id": "org/gguf", "drive_id": DEFAULT_DRIVE_ID,
+                "size_bytes": 5_000, "partial": False,
+                "revisions": [old_rev], "revision_refs": {"main": old_rev},
+            }],
+            "drives": [
+                {
+                    "id": DEFAULT_DRIVE_ID, "label": "Primary", "is_primary": True,
+                    "free_size": 10**10, "total_size": 10**11,
+                    "models": [{
+                        "model_id": "org/gguf", "drive_id": DEFAULT_DRIVE_ID,
+                        "size_bytes": 5_000, "partial": False,
+                        "revisions": [old_rev], "revision_refs": {"main": old_rev},
+                    }],
+                },
+                {
+                    "id": "nvme2", "label": "NVMe 2", "is_primary": False,
+                    "free_size": 10**10, "total_size": 10**11,
+                    "models": [{
+                        "model_id": "org/gguf", "drive_id": "nvme2",
+                        "size_bytes": 200, "partial": True, "has_partial_download": True,
+                        "revision": "main",
+                        "partial_revision_refs": {"main": new_rev},
+                        "partial_revisions": [new_rev],
+                        "partial_revision_size_bytes": {new_rev: 200},
+                        "selective_files_by_revision": {new_rev: ["Q4/model.gguf"]},
+                    }],
+                },
+            ],
+        }])
+
+        result = await mgr.queue_virtual_nas_download(
+            "org/gguf", "local", drive_id="nvme2",
+        )
+        self.assertEqual(result["resumed_files"], ["Q4/model.gguf"])
+        mgr.virtual_nas.queue_download_and_transfer.assert_awaited_once_with(
+            "org/gguf", new_rev, "local", [], 1_000,
+            requested_revision="main",
+            require_partial_cache=True,
+            download_cache_baseline_bytes=None,
+            files=["Q4/model.gguf"],
+            target_drive_ids={"local": "nvme2"},
+        )
+
+    def test_same_filesystem_drives_share_scheduling_endpoint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            nas, _hub1, _hub2 = VirtualNASMultiDriveTests._make_nas(self, Path(tmp))
+            # Both local drives live in the same TemporaryDirectory filesystem,
+            # so their resolved scheduling endpoints collapse to serialize work.
+            job_a = {
+                "kind": "download", "target_node_id": LOCAL_NODE_ID,
+                "target_drive_id": DEFAULT_DRIVE_ID,
+            }
+            job_b = {
+                "kind": "download", "target_node_id": LOCAL_NODE_ID,
+                "target_drive_id": "nvme2",
+            }
+            self.assertEqual(
+                nas._resolved_job_endpoints(job_a),
+                nas._resolved_job_endpoints(job_b),
+            )
+            # Remote drives on distinct filesystems (fs_group 0 vs 1) get
+            # distinct scheduling endpoints and can run concurrently.
+            nas._record_node_fs_groups("worker-1", [
+                {"id": DEFAULT_DRIVE_ID, "fs_group": 0},
+                {"id": "nvme2", "fs_group": 1},
+                {"id": "alias-on-primary", "fs_group": 0},
+            ])
+            ep_default = nas._resolve_endpoint_key("worker-1", DEFAULT_DRIVE_ID)
+            ep_nvme2 = nas._resolve_endpoint_key("worker-1", "nvme2")
+            ep_alias = nas._resolve_endpoint_key("worker-1", "alias-on-primary")
+            self.assertNotEqual(ep_default, ep_nvme2)
+            self.assertEqual(ep_default, ep_alias)
+
 
 if __name__ == "__main__":
     unittest.main()

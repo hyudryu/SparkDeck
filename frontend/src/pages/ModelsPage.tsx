@@ -481,6 +481,7 @@ export function ModelsPage() {
   const [recipeError, setRecipeError] = useState<string>()
   const [recipeTransferNotice, setRecipeTransferNotice] = useState<string>()
   const [recipeTransferJobs, setRecipeTransferJobs] = useState<Record<string, RecipeTrackedJob>>({})
+  const [recipeTargetDrives, setRecipeTargetDrives] = useState<Record<string, string>>({})
   const [sortMode, setSortMode] = useState<SortMode>(readSortMode)
   const [pinned, setPinned] = useState<string[]>(readPinned)
   const [expandedGroups, setExpandedGroups] = useState<string[]>([])
@@ -501,6 +502,7 @@ export function ModelsPage() {
   const [startNotice, setStartNotice] = useState<string>()
   const [editingDeployment, setEditingDeployment] = useState<Deployment>()
   const [launchSeed, setLaunchSeed] = useState<string>()
+  const [startTargetDrives, setStartTargetDrives] = useState<Record<string, string>>({})
   // Per-node preparation plan for launching a saved deployment: which nodes
   // hold the weights, which can receive them, and which are blocked (for
   // example by free disk space on the model-cache volume). Path deployments
@@ -1564,7 +1566,13 @@ export function ModelsPage() {
         // otherwise selecting a cache-empty worker would create a deployment
         // that can never load its model. Controller-local artifacts never go
         // through preparation because the controller already holds them.
-        const plan = await api.deployments.preparePreflight(deployment.id, nodeIds)
+        const activeStartDrives = Object.fromEntries(
+          Object.entries(startTargetDrives).filter(([id, driveId]) => nodeIds.includes(id) && driveId),
+        )
+        const hasStartDrives = Object.keys(activeStartDrives).length > 0
+        const plan = hasStartDrives
+          ? await api.deployments.preparePreflight(deployment.id, nodeIds, undefined, activeStartDrives)
+          : await api.deployments.preparePreflight(deployment.id, nodeIds)
         if (!plan.eligible) {
           throw new Error(plan.reason || 'The selected nodes cannot be prepared for launch')
         }
@@ -1582,11 +1590,10 @@ export function ModelsPage() {
             message: `${message}\n\nCapacity was verified on each selected node's model-cache volume.`,
             confirmLabel: 'Transfer & launch',
           })) return
-          const result = await api.deployments.prepare(
-            deployment.id,
-            nodeIds,
-            launchSeed && nodeIds.includes(launchSeed) ? launchSeed : undefined,
-          )
+          const seedArg = launchSeed && nodeIds.includes(launchSeed) ? launchSeed : undefined
+          const result = hasStartDrives
+            ? await api.deployments.prepare(deployment.id, nodeIds, seedArg, activeStartDrives)
+            : await api.deployments.prepare(deployment.id, nodeIds, seedArg)
           if (result.jobs.length) {
             setStartNotice('Preparing model weights…')
             const failure = await waitForPreparationJobs(result.jobs.map((job) => job.id))
@@ -1667,6 +1674,7 @@ export function ModelsPage() {
       setStartError(undefined)
       setStartNotice(undefined)
       setLaunchSeed(undefined)
+      setStartTargetDrives({})
       setStartSelection({ deployment, nodeIds: [] })
       return
     }
@@ -2098,6 +2106,7 @@ export function ModelsPage() {
     setRecipeError(undefined)
     setRecipeTransferNotice(undefined)
     setRecipeSeedNodeId(undefined)
+    setRecipeTargetDrives({})
     setRecipeDeployment({ recipe, nodeIds: nodeIds.filter((id) => !occupiedNodeReasons(resource.data ?? [], undefined, recipe.engine)[id]) })
   }
 
@@ -2111,7 +2120,13 @@ export function ModelsPage() {
       const seedNodeId = recipeSeedNodeId && nodeIds.includes(recipeSeedNodeId)
         ? recipeSeedNodeId
         : undefined
-      const plan = await api.storage.preparationPreflight(recipe.id, nodeIds, seedNodeId)
+      const activeRecipeDrives = Object.fromEntries(
+        Object.entries(recipeTargetDrives).filter(([id, driveId]) => nodeIds.includes(id) && driveId),
+      )
+      const hasRecipeDrives = Object.keys(activeRecipeDrives).length > 0
+      const plan = hasRecipeDrives
+        ? await api.storage.preparationPreflight(recipe.id, nodeIds, seedNodeId, activeRecipeDrives)
+        : await api.storage.preparationPreflight(recipe.id, nodeIds, seedNodeId)
       reloadTransferPreflight()
       if (!plan.eligible) throw new Error(plan.reason || 'The selected nodes are no longer eligible')
       if (plan.action === 'ready') {
@@ -2140,7 +2155,9 @@ export function ModelsPage() {
         confirmLabel: 'Start preparation',
       })) return
       setRecipeTransferNotice(undefined)
-      const result = await api.storage.prepareRecipe(recipe.id, nodeIds, seedNodeId)
+      const result = hasRecipeDrives
+        ? await api.storage.prepareRecipe(recipe.id, nodeIds, seedNodeId, activeRecipeDrives)
+        : await api.storage.prepareRecipe(recipe.id, nodeIds, seedNodeId)
       if (!result.jobs.length) {
         reloadModelCache()
         return
@@ -2650,8 +2667,30 @@ export function ModelsPage() {
                   const reason = !selectable
                     ? node.online === false ? 'Node is offline' : node.docker_ready === false ? 'Docker unavailable' : 'Node unavailable for deployment'
                     : trackedJob ? `Model preparation ${option?.active_job_status ?? 'queued'}` : eligible ? undefined : unavailableReasons[node.id]
+                  const driveOptions = option?.drives ?? []
+                  const selectedDriveId = recipeTargetDrives[node.id] || option?.recommended_drive_id || 'default'
+                  const selectedDrive = driveOptions.find((d) => d.id === selectedDriveId)
+                  const driveFree = selectedDrive?.free_bytes ?? option?.free_bytes
+                  const effectiveCapacity = driveFree != null && requiredBytes
+                    ? `${formatBytes(driveFree)} free · up to ${formatBytes(requiredBytes)} required`
+                    : capacity
                   return <div className={`recipe-transfer-target${eligible ? '' : ' unavailable'}`} key={node.id}>
-                    <span><strong>{node.name}</strong><small>{reason ?? capacity ?? 'Capacity verified at confirmation'}{reason && capacity ? ` · ${capacity}` : ''}</small></span>
+                    <span><strong>{node.name}</strong><small>{reason ?? effectiveCapacity ?? 'Capacity verified at confirmation'}{reason && effectiveCapacity ? ` · ${effectiveCapacity}` : ''}</small></span>
+                    {driveOptions.length > 1 && (
+                      <select
+                        className="recipe-drive-select"
+                        aria-label={`Target drive on ${node.name}`}
+                        value={selectedDriveId}
+                        disabled={recipeBusy}
+                        onChange={(event) => setRecipeTargetDrives((current) => ({ ...current, [node.id]: event.target.value }))}
+                      >
+                        {driveOptions.map((drive) => (
+                          <option key={drive.id} value={drive.id}>
+                            {drive.label}{drive.free_bytes != null ? ` · ${formatBytes(drive.free_bytes)} free` : ''}
+                          </option>
+                        ))}
+                      </select>
+                    )}
                   </div>
                 })}
               </div>}
@@ -2817,6 +2856,34 @@ export function ModelsPage() {
               legend={layoutLegend(deployment.deployment_mode, required)}
               help={controllerArtifact ? 'Local model artifacts can run only on the controller.' : pathBacked ? `Choose nodes that expose ${deployment.model_id}. The directory is mounted at the same path on each node, so a shared NAS copy is launchable wherever it exists. ${layoutHelp(deployment.deployment_mode)}` : adoptingDirect ? `Choose where to adopt this runtime. SparkDeck verifies or prepares ${deployment.model_id} on every selected node before promotion.` : !deployment.managed ? `Choose the nodes SparkDeck should manage for this imported runtime. ${flexibleParallel ? 'GPU ranks are divided evenly across the selected nodes.' : layoutHelp(deployment.deployment_mode)}` : savedLaunch ? `Choose where to launch. SparkDeck tracks which nodes hold ${deployment.model_id} and moves the weights to the rest via Virtual NAS.` : `Only nodes with ${deployment.model_id} already cached can be selected. ${layoutHelp(deployment.deployment_mode)}`}
             />}
+            {!directLifecycle && needsPrep && nodeIds.some((id) => {
+              const target = (plan?.targets ?? []).find((t) => t.node_id === id)
+              return Boolean(target && !target.has_required_weights && (target.drives?.length ?? 0) > 1)
+            }) && (
+              <div className="recipe-transfer-targets" aria-label="Target drives for weight download">
+                {nodeIds.map((id) => {
+                  const target = (plan?.targets ?? []).find((t) => t.node_id === id)
+                  if (!target || target.has_required_weights || (target.drives?.length ?? 0) <= 1) return null
+                  const selectedDrive = startTargetDrives[id] || target.recommended_drive_id || 'default'
+                  return (
+                    <label className="field" key={`start-drive:${id}`}>
+                      <span>Target drive on {target.node_name}</span>
+                      <select
+                        value={selectedDrive}
+                        disabled={startBusy}
+                        onChange={(event) => setStartTargetDrives((current) => ({ ...current, [id]: event.target.value }))}
+                      >
+                        {(target.drives ?? []).map((drive) => (
+                          <option key={drive.id} value={drive.id}>
+                            {drive.label}{drive.free_bytes != null ? ` · ${formatBytes(drive.free_bytes)} free` : ''}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  )
+                })}
+              </div>
+            )}
             {!directLifecycle && needsPrep && nodeIds.length > 1 && <label className="field"><span>Hub download seed (optional)</span>
               <select
                 value={launchSeed && nodeIds.includes(launchSeed) ? launchSeed : ''}

@@ -381,7 +381,32 @@ h2 { font-size: 18px; line-height: 1.35; font-weight: 600; letter-spacing: -0.01
 .storage-node-panel { min-width: 0; padding: 15px; transition: background 140ms ease, border-color 140ms ease; }
 .storage-node-panel.drop-target { border-style: dashed; border-color: color-mix(in srgb, var(--accent) 45%, var(--border-strong)); }
 .storage-node-panel.drop-active { border-style: solid; border-color: var(--accent); background: var(--accent-soft); }
-.storage-node-heading { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 10px; align-items: start; }.storage-node-heading > svg { margin-top: 2px; color: var(--text-tertiary); }.storage-node-heading h3 { margin: 0; overflow: hidden; font-size: 14px; text-overflow: ellipsis; white-space: nowrap; }
+.storage-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin: -4px 0 14px; }
+.storage-toolbar .storage-model-search { margin: 0; }
+.storage-mode-toggle { display: inline-flex; gap: 2px; padding: 3px; background: var(--bg-subtle); border: 1px solid var(--border-subtle); border-radius: 8px; }
+.storage-mode-toggle button { min-height: 30px; padding: 4px 11px; border: 0; border-radius: 6px; color: var(--text-secondary); background: transparent; font: inherit; font-size: 12px; font-weight: 600; cursor: pointer; }
+.storage-mode-toggle button.active { color: var(--text-primary); background: var(--bg-surface); box-shadow: 0 1px 3px rgba(0, 0, 0, .08); }
+.storage-node-heading { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 10px; align-items: start; }.storage-node-heading > svg { margin-top: 2px; color: var(--text-tertiary); }.storage-node-heading h3 { margin: 0; overflow: hidden; font-size: 14px; text-overflow: ellipsis; white-space: nowrap; }
+.storage-manage-drives-btn { min-height: 28px; padding: 3px 8px; font-size: 11px; }
+.storage-node-panel-multi { grid-column: span 2; }
+@media (max-width: 780px) { .storage-node-panel-multi { grid-column: auto; } }
+.storage-drive-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; margin-top: 12px; }
+.storage-drive-card { min-width: 0; padding: 11px; background: var(--bg-surface); border: 1px solid var(--border-subtle); border-radius: 9px; transition: background 140ms ease, border-color 140ms ease; }
+.storage-drive-card.drop-target { border-style: dashed; border-color: color-mix(in srgb, var(--accent) 45%, var(--border-strong)); }
+.storage-drive-card.drop-active { border-style: solid; border-color: var(--accent); background: var(--accent-soft); }
+.storage-drive-heading { display: flex; align-items: center; gap: 6px; font-size: 12px; }
+.storage-drive-heading strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.storage-drive-badge { padding: 1px 6px; border-radius: 999px; font-size: 10px; font-weight: 600; color: var(--text-secondary); background: var(--bg-subtle); border: 1px solid var(--border-subtle); }
+.storage-drives-modal { max-width: 600px; }
+.storage-drives-section { margin-top: 14px; }
+.storage-drives-section h3, .storage-custom-drive-form h3 { margin: 0 0 8px; font-size: 13px; }
+.storage-configured-drives, .storage-detected-disks { display: grid; gap: 7px; padding: 0; margin: 0; list-style: none; }
+.storage-configured-drives li, .storage-detected-disks li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 10px; align-items: center; padding: 9px 11px; background: var(--bg-subtle); border: 1px solid var(--border-subtle); border-radius: 8px; }
+.storage-configured-drives strong, .storage-detected-disks strong, .storage-configured-drives small, .storage-detected-disks small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.storage-configured-drives small, .storage-detected-disks small { color: var(--text-secondary); font-size: 11px; }
+.storage-custom-drive-form { margin-top: 16px; display: grid; gap: 10px; }
+.storage-transfer-mode-row { max-width: 320px; }
+.recipe-drive-select { min-height: 30px; padding: 4px 8px; border: 1px solid var(--border-subtle); border-radius: 6px; color: var(--text-primary); background: var(--bg-surface); font: inherit; font-size: 12px; }
 .storage-capacity { display: flex; justify-content: space-between; gap: 10px; margin-top: 14px; color: var(--text-secondary); font-size: 11px; }
 .storage-capacity-track { height: 4px; margin-top: 7px; overflow: hidden; background: var(--bg-subtle); border-radius: 2px; }.storage-capacity-track span { display: block; height: 100%; background: var(--accent); }
 .storage-drop-hint { min-height: 18px; margin: 10px 0 7px; color: var(--text-tertiary); font-size: 11px; }.drop-active .storage-drop-hint { color: var(--accent); font-weight: 600; }

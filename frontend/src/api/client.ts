@@ -41,6 +41,7 @@ import type {
   ControllerTransferPreflight,
   ControllerTransferStatus,
   CreateStorageTransferInput,
+  StorageNodeDisksResponse,
   StorageState,
   StorageTransferJob,
   StorageTransferPreflight,
@@ -863,17 +864,25 @@ export const api = {
       })
       return deploymentFromWire(data)
     },
-    preparePreflight: (id: string, nodeIds: string[], signal?: AbortSignal) => request<RecipePreparationPlan>(
+    preparePreflight: (id: string, nodeIds: string[], signal?: AbortSignal, targetDriveIds?: Record<string, string>) => request<RecipePreparationPlan>(
       `/api/v1/deployments/${encodeURIComponent(id)}/prepare/preflight`,
-      { method: 'POST', body: JSON.stringify({ node_ids: nodeIds }), signal },
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          node_ids: nodeIds,
+          target_drive_ids: targetDriveIds && Object.keys(targetDriveIds).length ? targetDriveIds : undefined,
+        }),
+        signal,
+      },
     ),
-    prepare: (id: string, nodeIds: string[], downloadNodeId?: string) => request<RecipePreparationResult>(
+    prepare: (id: string, nodeIds: string[], downloadNodeId?: string, targetDriveIds?: Record<string, string>) => request<RecipePreparationResult>(
       `/api/v1/deployments/${encodeURIComponent(id)}/prepare`,
       {
         method: 'POST',
         body: JSON.stringify({
           node_ids: nodeIds,
           download_node_id: downloadNodeId || undefined,
+          target_drive_ids: targetDriveIds && Object.keys(targetDriveIds).length ? targetDriveIds : undefined,
         }),
       },
       NO_REQUEST_TIMEOUT,
@@ -1196,42 +1205,75 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify({ enabled }),
     }),
-    preflight: (modelId: string, revision = 'main', signal?: AbortSignal, artifact?: string) => request<StorageTransferPreflight>('/api/v1/storage/transfers/preflight', {
+    preflight: (modelId: string, revision = 'main', signal?: AbortSignal, artifact?: string, targetDriveIds?: Record<string, string>) => request<StorageTransferPreflight>('/api/v1/storage/transfers/preflight', {
       method: 'POST',
-      body: JSON.stringify({ model_id: modelId, revision, artifact: artifact || undefined }),
+      body: JSON.stringify({
+        model_id: modelId,
+        revision,
+        artifact: artifact || undefined,
+        target_drive_ids: targetDriveIds && Object.keys(targetDriveIds).length ? targetDriveIds : undefined,
+      }),
       signal,
     }),
     transfer: (input: CreateStorageTransferInput) => request<StorageTransferResult>('/api/v1/storage/transfers', {
       method: 'POST',
       body: JSON.stringify(input),
     }),
-    finishDownload: (nodeId: string, modelId: string, revision?: string) => request<StorageTransferResult>(
+    finishDownload: (nodeId: string, modelId: string, revision?: string, driveId?: string) => request<StorageTransferResult>(
       `/api/v1/storage/nodes/${encodeURIComponent(nodeId)}/models/${encodeURIComponent(modelId)}/download`,
       {
         method: 'POST',
-        body: JSON.stringify(revision ? { revision } : {}),
+        body: JSON.stringify({
+          ...(revision ? { revision } : {}),
+          ...(driveId && driveId !== 'default' ? { drive_id: driveId } : {}),
+        }),
       },
       NO_REQUEST_TIMEOUT,
     ),
-    preparationPreflight: (recipeId: string, nodeIds: string[], downloadNodeId?: string) => request<RecipePreparationPlan>(`/api/v1/recipes/${encodeURIComponent(recipeId)}/prepare/preflight`, {
-      method: 'POST',
-      body: JSON.stringify({ node_ids: nodeIds, download_node_id: downloadNodeId || undefined }),
-    }),
-    prepareRecipe: (recipeId: string, nodeIds: string[], downloadNodeId?: string) => request<RecipePreparationResult>(`/api/v1/recipes/${encodeURIComponent(recipeId)}/prepare`, {
-      method: 'POST',
-      body: JSON.stringify({ node_ids: nodeIds, download_node_id: downloadNodeId || undefined }),
-    }, NO_REQUEST_TIMEOUT),
-    preparationPreflightModel: (modelId: string, revision: string | undefined, nodeIds: string[], downloadNodeId?: string, artifact?: string) => request<RecipePreparationPlan>('/api/v1/storage/preparations/preflight', {
+    pullModel: (nodeId: string, modelId: string, options?: { revision?: string; driveId?: string }) => request<StorageTransferResult>(
+      `/api/v1/storage/nodes/${encodeURIComponent(nodeId)}/models/${encodeURIComponent(modelId)}/download`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          revision: options?.revision || 'main',
+          drive_id: options?.driveId || 'default',
+          allow_fresh: true,
+        }),
+      },
+      NO_REQUEST_TIMEOUT,
+    ),
+    disks: (nodeId: string, signal?: AbortSignal) => request<StorageNodeDisksResponse>(
+      `/api/v1/storage/nodes/${encodeURIComponent(nodeId)}/disks`,
+      { signal },
+    ),
+    addDrive: (nodeId: string, input: { label: string; path: string; id?: string }) => request<StorageNodeDisksResponse>(
+      `/api/v1/storage/nodes/${encodeURIComponent(nodeId)}/drives`,
+      {
+        method: 'POST',
+        body: JSON.stringify(input),
+      },
+    ),
+    removeDrive: (nodeId: string, driveId: string) => request<StorageNodeDisksResponse>(
+      `/api/v1/storage/nodes/${encodeURIComponent(nodeId)}/drives/${encodeURIComponent(driveId)}`,
+      { method: 'DELETE' },
+    ),
+    preparationPreflight: (recipeId: string, nodeIds: string[], downloadNodeId?: string, targetDriveIds?: Record<string, string>) => request<RecipePreparationPlan>(`/api/v1/recipes/${encodeURIComponent(recipeId)}/prepare/preflight`, {
       method: 'POST',
       body: JSON.stringify({
-        model_id: modelId,
-        revision: revision || undefined,
         node_ids: nodeIds,
         download_node_id: downloadNodeId || undefined,
-        artifact: artifact || undefined,
+        target_drive_ids: targetDriveIds && Object.keys(targetDriveIds).length ? targetDriveIds : undefined,
       }),
     }),
-    prepareModel: (modelId: string, revision: string | undefined, nodeIds: string[], downloadNodeId?: string, artifact?: string) => request<RecipePreparationResult>('/api/v1/storage/preparations', {
+    prepareRecipe: (recipeId: string, nodeIds: string[], downloadNodeId?: string, targetDriveIds?: Record<string, string>) => request<RecipePreparationResult>(`/api/v1/recipes/${encodeURIComponent(recipeId)}/prepare`, {
+      method: 'POST',
+      body: JSON.stringify({
+        node_ids: nodeIds,
+        download_node_id: downloadNodeId || undefined,
+        target_drive_ids: targetDriveIds && Object.keys(targetDriveIds).length ? targetDriveIds : undefined,
+      }),
+    }, NO_REQUEST_TIMEOUT),
+    preparationPreflightModel: (modelId: string, revision: string | undefined, nodeIds: string[], downloadNodeId?: string, artifact?: string, targetDriveIds?: Record<string, string>) => request<RecipePreparationPlan>('/api/v1/storage/preparations/preflight', {
       method: 'POST',
       body: JSON.stringify({
         model_id: modelId,
@@ -1239,13 +1281,25 @@ export const api = {
         node_ids: nodeIds,
         download_node_id: downloadNodeId || undefined,
         artifact: artifact || undefined,
+        target_drive_ids: targetDriveIds && Object.keys(targetDriveIds).length ? targetDriveIds : undefined,
+      }),
+    }),
+    prepareModel: (modelId: string, revision: string | undefined, nodeIds: string[], downloadNodeId?: string, artifact?: string, targetDriveIds?: Record<string, string>) => request<RecipePreparationResult>('/api/v1/storage/preparations', {
+      method: 'POST',
+      body: JSON.stringify({
+        model_id: modelId,
+        revision: revision || undefined,
+        node_ids: nodeIds,
+        download_node_id: downloadNodeId || undefined,
+        artifact: artifact || undefined,
+        target_drive_ids: targetDriveIds && Object.keys(targetDriveIds).length ? targetDriveIds : undefined,
       }),
     }, NO_REQUEST_TIMEOUT),
     cancel: (id: string) => request<StorageTransferJob | undefined>(`/api/v1/storage/transfers/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     }),
-    removeModel: (nodeId: string, modelId: string) => request<void>(
-      `/api/v1/storage/nodes/${encodeURIComponent(nodeId)}/models/${encodeURIComponent(modelId)}`,
+    removeModel: (nodeId: string, modelId: string, driveId?: string) => request<void>(
+      `/api/v1/storage/nodes/${encodeURIComponent(nodeId)}/models/${encodeURIComponent(modelId)}${driveId && driveId !== 'default' ? `?drive_id=${encodeURIComponent(driveId)}` : ''}`,
       { method: 'DELETE' },
       NO_REQUEST_TIMEOUT,
     ),

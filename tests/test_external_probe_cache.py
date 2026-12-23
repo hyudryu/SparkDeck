@@ -102,7 +102,7 @@ class ExternalProbeCacheTests(unittest.IsolatedAsyncioTestCase):
                 _external_deployment("ext-1", "ext-1"),
                 "http://10.0.0.50:8000",
             )
-            key = ("ext-1", "http://10.0.0.50:8000", "sglang", None)
+            key = ("ext-1", "http://10.0.0.50:8000", "sglang", None, None)
             stale_at = time.monotonic() - (EXTERNAL_PROBE_TTL_SECONDS + 1.0)
             self.assertLess(time.monotonic() - stale_at, EXTERNAL_PROBE_STALE_SECONDS)
             service._external_probe_cache[key] = (stale_at, False)
@@ -238,7 +238,7 @@ class ExternalProbeCacheTests(unittest.IsolatedAsyncioTestCase):
                 _external_deployment("ext-del", "ext-del"),
                 "http://10.0.0.77:8000",
             )
-            key = ("ext-del", "http://10.0.0.77:8000", "sglang", None)
+            key = ("ext-del", "http://10.0.0.77:8000", "sglang", None, None)
             service._external_probe_cache[key] = (
                 time.monotonic() - (EXTERNAL_PROBE_TTL_SECONDS + 1.0),
                 False,
@@ -259,3 +259,115 @@ class ExternalProbeCacheTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(task.cancelled())
             await service.close()
             await manager.aclose()
+
+    async def test_invalidation_during_cold_probe_does_not_cancel_waiting_caller(self):
+        started = asyncio.Event()
+        stuck = asyncio.Event()
+
+        async def health(_http, _base_url, _cred):
+            started.set()
+            await stuck.wait()
+
+        with tempfile.TemporaryDirectory() as directory:
+            manager = _FakeManager()
+            service = SparkDeckService(manager, Path(directory))
+            service.store.add_deployment(
+                _external_deployment("ext-race", "ext-race"),
+                "http://10.0.0.88:8000",
+            )
+            try:
+                with patch.object(
+                    service.registry, "get",
+                    Mock(return_value=SimpleNamespace(health=health)),
+                ):
+                    waiter = asyncio.create_task(service.deployments())
+                    await asyncio.wait_for(started.wait(), timeout=1.5)
+                    key = ("ext-race", "http://10.0.0.88:8000", "sglang", None, None)
+                    probe_task = service._external_probe_tasks[key]
+
+                    await service.delete_deployment("ext-race")
+                    result = await asyncio.wait_for(waiter, timeout=1.5)
+
+                self.assertIsInstance(result, list)
+                self.assertTrue(probe_task.cancelled())
+            finally:
+                await service.close()
+                await manager.aclose()
+
+    async def test_discovered_container_restart_does_not_reuse_pre_stop_healthy_verdict(self):
+        healthy_now = True
+
+        async def health(_http, _base_url, _cred):
+            if not healthy_now:
+                raise RuntimeError("connection refused")
+
+        container = {
+            "id": "abc123",
+            "name": "white-whale",
+            "status": "running",
+            "model": "diffbot/DeepSeek-V4.1-Flash",
+            "served_model": "deepseek-v4.1-flash",
+            "served_models": ["deepseek-v4.1-flash"],
+            "port": 8001,
+            "managed": False,
+            "engine": "vllm",
+            "started_at": "2026-12-23T01:00:00Z",
+            "phase": {"phase": "ready", "progress": 1.0, "message": "vLLM API ready"},
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            manager = _FakeManager(containers=[container])
+            service = SparkDeckService(manager, Path(directory))
+            try:
+                with patch.object(
+                    service.registry, "get",
+                    Mock(return_value=SimpleNamespace(health=health)),
+                ):
+                    # 1. Container is healthy and cached.
+                    first = await service.deployments()
+                    self.assertEqual(first[0]["status"], "running")
+
+                    # 2. Container restarts (new started_at, still loading weights, port closed).
+                    healthy_now = False
+                    manager._containers = [{
+                        **container,
+                        "status": "running",
+                        "started_at": "2026-12-23T02:00:00Z",
+                        "phase": {"phase": "loading", "progress": 0.2, "message": "Loading weights"},
+                    }]
+                    restarted = await service.deployments()
+                    self.assertEqual(restarted[0]["status"], "starting")
+
+                    # 3. Even without started_at changing, observing a stopped container
+                    # invalidates any cached healthy verdict before it starts again.
+                    healthy_now = True
+                    manager._containers = [{
+                        **container,
+                        "started_at": None,
+                        "created": None,
+                        "status": "running",
+                        "phase": {"phase": "ready", "progress": 1.0, "message": "vLLM API ready"},
+                    }]
+                    self.assertEqual((await service.deployments())[0]["status"], "running")
+
+                    manager._containers = [{
+                        **container,
+                        "started_at": None,
+                        "created": None,
+                        "status": "exited",
+                        "phase": {"phase": "stopped", "progress": 0.0, "message": "Stopped"},
+                    }]
+                    self.assertEqual((await service.deployments())[0]["status"], "stopped")
+
+                    healthy_now = False
+                    manager._containers = [{
+                        **container,
+                        "started_at": None,
+                        "created": None,
+                        "status": "running",
+                        "phase": {"phase": "loading", "progress": 0.1, "message": "Loading weights"},
+                    }]
+                    restarted_again = await service.deployments()
+                    self.assertEqual(restarted_again[0]["status"], "starting")
+            finally:
+                await service.close()
+                await manager.aclose()

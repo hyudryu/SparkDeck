@@ -559,10 +559,10 @@ class SparkDeckService:
         self._source_routing_cache = {}
         self._source_routing_refresh_tasks = {}
         self._external_probe_cache: dict[
-            tuple[str, str, str, str | None], tuple[float, bool]
+            tuple[str, str, str, str | None, Any], tuple[float, bool]
         ] = {}
         self._external_probe_tasks: dict[
-            tuple[str, str, str, str | None], asyncio.Task
+            tuple[str, str, str, str | None, Any], asyncio.Task
         ] = {}
 
     def register_consent_canceller(self, canceller: Any) -> None:
@@ -2029,7 +2029,7 @@ class SparkDeckService:
 
     async def _run_external_probe(
         self,
-        key: tuple[str, str, str, str | None],
+        key: tuple[str, str, str, str | None, Any],
         deployment_id: str,
         runtime: str,
         base_url: str,
@@ -2067,7 +2067,7 @@ class SparkDeckService:
 
     def _ensure_external_probe_task(
         self,
-        key: tuple[str, str, str, str | None],
+        key: tuple[str, str, str, str | None, Any],
         deployment_id: str,
         runtime: str,
         base_url: str,
@@ -2097,6 +2097,7 @@ class SparkDeckService:
         deployment_id = str(deployment.get("id") or "")
         discovered = deployment_id.startswith("container:")
         if discovered and deployment.get("status") not in {"running", "starting"}:
+            self._invalidate_external_probe_cache(deployment_id)
             return
         base_url = deployment.get("_base_url")
         if not base_url and discovered:
@@ -2132,7 +2133,14 @@ class SparkDeckService:
 
         if not isinstance(getattr(self, "_external_probe_cache", None), dict):
             self._external_probe_cache = {}
-        key = (deployment_id, str(base_url), str(runtime), credential_ref)
+        launch_generation = deployment.get("last_deployed_at") if discovered else None
+        key = (
+            deployment_id,
+            str(base_url),
+            str(runtime),
+            credential_ref,
+            launch_generation,
+        )
         cached = self._external_probe_cache.get(key)
         if cached is not None:
             age = time.monotonic() - cached[0]
@@ -2158,7 +2166,17 @@ class SparkDeckService:
                     deployment, discovered=discovered, healthy=cached[1],
                 )
             return
-        healthy = await asyncio.shield(task)
+        try:
+            healthy = await asyncio.shield(task)
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            if current is not None and current.cancelling() > 0:
+                raise
+            # The shared probe task was cancelled by cache invalidation (e.g.
+            # deployment deletion or restart) rather than this caller being
+            # cancelled. Leave the deployment untouched and let callers such as
+            # ``_deployment_log_loop`` continue cleanly.
+            return
         self._apply_external_probe_verdict(
             deployment, discovered=discovered, healthy=healthy,
         )
@@ -5319,6 +5337,7 @@ class SparkDeckService:
         instance: int | None = None,
     ) -> dict[str, Any]:
         async with self._deployment_lifecycle_lock(deployment_id):
+            self._invalidate_external_probe_cache(deployment_id)
             launch_task = self._deployment_launch_tasks.get(deployment_id)
             if launch_task is not None and not launch_task.done():
                 raise RuntimeError(
